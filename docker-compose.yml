@@ -1,0 +1,58 @@
+services:
+  # ── FastAPI app ─────────────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      target: development
+    container_name: tenant_book_api
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://tenant_user:tenant_pass@postgres:5432/tenant_book
+      REDIS_URL: redis://redis:6379/0
+      ENV: development
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - .:/app          # hot-reload: mounts local source into container
+    restart: unless-stopped
+
+  # ── PostgreSQL ───────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: tenant_book_postgres
+    environment:
+      POSTGRES_USER: tenant_user
+      POSTGRES_PASSWORD: tenant_pass
+      POSTGRES_DB: tenant_book
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tenant_user -d tenant_book"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # ── Redis ────────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: tenant_book_redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
