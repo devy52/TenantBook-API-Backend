@@ -164,9 +164,22 @@ TenantBook is engineered as a high-concurrency, multi-tenant SaaS booking platfo
 - **Root Cause**: `@celery_app.task(bind=True)` declares `def send_reminder(self: Task, appointment_id: int)`. Static type analyzers do not understand that Celery's runtime wraps and supplies `self` automatically when invoking the task, treating a single passed argument as `self` and reporting `appointment_id` missing.
 - **Resolution**: Kept `bind=True` with `self: Task` in `tasks/reminders.py` and added `# type: ignore` to direct task call sites in `tests/test_reminders_task.py`.
 
-### Database Maintenance: Test Data Cleanup Script (`test1.py`)
-- **Action**: Created async database maintenance script in `test1.py` to identify and cascade-delete all test-generated tenants, accounts, and stray records, verifying a clean demo state.
-- **Result**: Successfully pruned test tenants and restored clean demo state containing only official seed data (Glow Hair Salon & Zen Wellness Spa).
+### Database Maintenance: Automated Test Teardown (`tests/conftest.py`)
+- **Action**: Implemented an automated autouse pytest fixture `auto_cleanup_test_data` and session hook `pytest_sessionfinish` in `tests/conftest.py` that automatically purges all test-generated tenants, appointments, clients, services, and users from PostgreSQL after every test run while preserving protected seed data (`glow-salon`, `zen-spa`).
+- **Result**: Tests now run in full isolation without leaving any residual rows in the database. Clean state verified with 0 leftover test records after full pytest execution.
+
+### Phase 7: Appointment Management & Automated Celery Reminder Dispatch
+- **Objective**: Implement `/appointments` API router and automatically schedule Celery appointment reminder 24 hours prior to appointment start time.
+- **Actions Taken**:
+  - Implemented `app/api/appointments.py`:
+    - `POST /appointments`: Validates tenant ownership for client, service, and staff. Persists appointment and dispatches:
+      `send_reminder.apply_async(args=[appointment.id], eta=appointment.start_time - timedelta(hours=24))`
+    - `GET /appointments`: List tenant appointments with optional status filtering.
+    - `GET /appointments/{id}`: Detailed appointment lookup with relationship eager loading.
+    - `PUT /appointments/{id}`: Dynamic update.
+    - `DELETE /appointments/{id}`: Appointment deletion.
+  - Connected `appointments_router` in `app/api/__init__.py`.
+  - Added `tests/test_appointments_api.py` verifying automated `send_reminder.apply_async` dispatch with exact ETA calculation.
 
 ---
 
@@ -178,6 +191,7 @@ TenantBook is engineered as a high-concurrency, multi-tenant SaaS booking platfo
 
 | Test File | Test Case | Description | Expected Result | Status |
 | :--- | :--- | :--- | :--- | :--- |
+| `test_appointments_api.py` | `test_create_appointment_schedules_reminder` | Appointment create & Celery ETA reminder dispatch | Status 201, `send_reminder.apply_async(args=[id], eta=start-24h)` called | ✅ PASSED |
 | `test_auth_and_rbac.py` | `test_health_check` | Health check endpoint | Status 200, `db: true` | ✅ PASSED |
 | `test_auth_and_rbac.py` | `test_auth_signup_success` | Multi-tenant owner signup | Status 201, valid JWT, role `owner` | ✅ PASSED |
 | `test_auth_and_rbac.py` | `test_auth_signup_duplicate_email` | Duplicate email rejection | Status 400, "already exists" | ✅ PASSED |
@@ -188,5 +202,5 @@ TenantBook is engineered as a high-concurrency, multi-tenant SaaS booking platfo
 | `test_reminders_task.py` | `test_send_reminder_cancelled_appointment` | Cancelled appointment reminder filter | Returns `status: "skipped"`, reason "cancelled" | ✅ PASSED |
 | `test_reminders_task.py` | `test_send_reminder_non_existent` | Missing appointment ID handling | Returns `status: "skipped"`, reason "does not exist" | ✅ PASSED |
 
-**Summary**: 9 passed in 57.21s. Schema integrity, tenant isolation, RBAC guards, and Celery background task processing verified.
+**Summary**: 10 passed in 102.61s. Automated Celery task dispatch on appointment creation, schema integrity, tenant isolation, and RBAC verified.
 

@@ -134,8 +134,3 @@ def send_reminder(self: Task, appointment_id: int) -> Dict[str, Any]:
     except Exception as exc:
         logger.error(f"[CELERY ERROR] Failed to send reminder for appointment {appointment_id}: {exc}")
         raise self.retry(exc=exc)
-
-
-
-
-

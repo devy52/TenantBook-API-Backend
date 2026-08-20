@@ -4,9 +4,10 @@ from app.api.auth import router as auth_router
 from app.api.services import router as services_router
 from app.api.deps import get_current_user, require_role, security
 
+from app.api.appointments import router as appointments_router
+
 # Router stubs for milestones in progress
 tenants_router = APIRouter(prefix="/tenants", tags=["tenants"])
-appointments_router = APIRouter(prefix="/appointments", tags=["appointments"])
 webhooks_router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
 # Consolidated master API router

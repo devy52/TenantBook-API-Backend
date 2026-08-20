@@ -19,7 +19,7 @@ class AppointmentBase(BaseModel):
 
 
 class AppointmentCreate(AppointmentBase):
-    tenant_id: UUID
+    tenant_id: Optional[UUID] = None
     status: AppointmentStatus = Field(default=AppointmentStatus.PENDING)
 
 
