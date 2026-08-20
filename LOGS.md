@@ -78,70 +78,45 @@ TenantBook is engineered as a high-concurrency, multi-tenant SaaS booking platfo
   - Mounted routers in `main.py`.
   - Created automated test suite `tests/test_auth_and_rbac.py` and resolved pytest event-loop pooling conflicts.
 
+### Phase 6: Celery Background Tasks & Appointment Reminders
+- **Objective**: Implement Celery background task worker application using Redis broker and build asynchronous appointment reminder dispatch.
+- **Actions Taken**:
+  - Implemented `tasks/celery_app.py`:
+    - Configured Celery instance with `broker=settings.REDIS_URL` and `backend=settings.REDIS_URL`.
+    - Enforced `task_serializer="json"`, `result_serializer="json"`, `accept_content=["json"]`, and `enable_utc=True`.
+  - Implemented `tasks/reminders.py`:
+    - Defined `@celery_app.task(name="tasks.reminders.send_reminder", bind=True, max_retries=3)`.
+    - Added `_fetch_and_dispatch_reminder(appointment_id: int)` which queries the appointment with related `client`, `service`, `tenant`, and `user` (staff).
+    - Built safe bridge `_run_coroutine_safely` allowing synchronous Celery workers as well as running pytest/FastAPI event loops to execute the async task without event loop collisions.
+    - Uses `NullPool` engine and explicitly awaits `task_engine.dispose()` to prevent cross-loop connection leaks.
+  - Implemented `tests/test_reminders_task.py`:
+    - Added 4 test cases verifying Celery configuration, successful confirmed reminder dispatch, skipped cancelled appointments, and non-existent appointment handling.
+
 ---
 
 ## 3. Deep-Dive File Modification Records
 
-### `core/security.py`
-- **Initial State**: Contained placeholder `pwd_context = CryptContext(schemes=["bcrypt"])` and local `create_access_token` / `decode_access_token`.
-- **Modifications**:
-  - Removed `passlib` due to Python 3.12+ `bcrypt.__about__` deprecation.
-  - Added direct `bcrypt.hashpw` and `bcrypt.checkpw` helpers with 72-byte truncation safety.
-  - Added in-memory JWKS cache: `_jwks_cache = {"keys": [], "fetched_at": 0}` with 600s TTL.
-  - Added `_fetch_supabase_jwks()`: uses `httpx.Client(timeout=5.0)` to fetch `{SUPABASE_URL}/auth/v1/.well-known/jwks.json`.
-  - Added `verify_supabase_jwt(token: str) -> dict[str, Any]`: handles Bearer prefix trimming, header inspection (`kid`), JWK decoding, and fallback to `settings.SECRET_KEY`.
+### `tasks/celery_app.py`
+- **Purpose**: Central Celery application entrypoint and task broker configuration.
+- **Key Settings**:
+  - Broker & Backend: `settings.REDIS_URL` (`redis://localhost:6379/0`).
+  - Serializer: Strict `json` (task & result).
+  - Timezone: `UTC` with `enable_utc=True`.
+  - Hard time limit: 300 seconds (5 minutes).
+  - Prefetch multiplier: 1 (fair dispatch for long-running I/O tasks).
 
-### `app/api/deps.py` & `api/deps.py`
-- **Purpose**: Central dependency injection module for request-level authentication and authorization.
+### `tasks/reminders.py`
+- **Purpose**: Background task module for scheduling and dispatching client appointment notifications.
 - **Key Functions**:
-  - `get_current_user(credentials: Optional[HTTPAuthorizationCredentials], db: AsyncSession)`:
-    1. Validates presence of Bearer credentials (returns `401 Unauthorized` if missing).
-    2. Validates token via `verify_supabase_jwt`.
-    3. Queries `User` by `email` (primary) or `id` (fallback).
-    4. Validates `user.is_active` (returns `401 Unauthorized` if disabled).
-    5. Returns active `User` instance.
-  - `require_role(*allowed_roles: Union[str, UserRole])`:
-    1. Normalizes allowed roles into a lowercase set.
-    2. Compares `current_user.role` against allowed roles.
-    3. Raises `403 Forbidden` (`Operation not permitted: insufficient privileges`) if user lacks permission.
+  - `send_reminder(self: Task, appointment_id: int) -> dict`: Main task entrypoint. Catches exceptions and triggers `self.retry(exc=exc, countdown=60)`.
+  - `_fetch_and_dispatch_reminder(appointment_id: int)`: Loads appointment with joined relationships, validates status, formats customized reminder string, logs delivery, and returns metadata payload.
+  - `_run_coroutine_safely(coro)`: Dispatches coroutines via `ThreadPoolExecutor` if called inside an existing active event loop (e.g. pytest async test runner) or via `asyncio.run` in standalone worker processes.
 
-### `schemas/user.py` & `schemas/__init__.py`
-- **Modifications**:
-  - Added `UserSignUp(BaseModel)` with fields: `email`, `password` (min 8 chars), `full_name`, `tenant_name`, and optional regex-validated `tenant_slug`.
-  - Added `SignUpResponse(BaseModel)` containing `user: UserResponse`, `tenant: TenantResponse`, `access_token: str`, and `token_type: str`.
-  - Exported schemas in `schemas/__init__.py`.
+### `tasks/__init__.py`
+- **Modifications**: Re-exports `celery_app` and `send_reminder` for clean root imports.
 
-### `app/api/auth.py`
-- **Endpoints**:
-  - `POST /auth/signup` (201 Created): Uniqueness checks on email and slug $\rightarrow$ optional Supabase Auth signup $\rightarrow$ atomic local `Tenant` + `User(role=owner)` creation $\rightarrow$ issues JWT $\rightarrow$ returns `SignUpResponse`.
-  - `POST /auth/login` (200 OK): Validates email & bcrypt hash $\rightarrow$ updates `last_login_at` $\rightarrow$ returns `Token(access_token, token_type="bearer")`.
-  - `GET /auth/me` (200 OK): Injects `current_user: User = Depends(get_current_user)` and returns profile.
-
-### `app/api/services.py`
-- **Endpoints**:
-  - `GET /services`: Filters services by `Service.tenant_id == current_user.tenant_id`.
-  - `POST /services`: Injects `require_role("owner", "admin")` to create a service.
-  - `GET /services/{id}`: Returns single service if matching `tenant_id` (404 otherwise).
-  - `PUT /services/{id}`: Updates service fields (requires `owner` or `admin`).
-  - `DELETE /services/{id}`: Injects `require_role(UserRole.OWNER)`. Deletes service if owned by current tenant; returns 403 for staff, 404 if not found, 204 No Content on success.
-
-### `app/api/__init__.py`
-- **Modifications**:
-  - Structured `app/api/__init__.py` to consolidate all sub-routers (`auth_router`, `services_router`, `tenants_router`, `appointments_router`, `webhooks_router`) into a single master `api_router`.
-  - Re-exported core dependencies (`get_current_user`, `require_role`, `security`).
-  - Removed duplicate root `api/` directory in favor of standardizing solely on `app/api/`.
-
-### `main.py`
-- **Modifications**:
-  - Replaced manual router imports and stub mounts with a single clean inclusion: `app.include_router(api_router)`.
-
-
-
-### `tests/test_auth_and_rbac.py`
-- **Modifications**:
-  - Configured `test_engine` with `poolclass=pool.NullPool` to prevent connection leaks across event loops.
-  - Overrode `get_db` dependency with `TestSessionLocal`.
-  - Implemented 5 end-to-end async tests.
+### `tests/test_reminders_task.py`
+- **Modifications**: Created comprehensive automated test suite testing configuration, confirmed appointments, cancelled appointments, and edge cases.
 
 ---
 
@@ -164,7 +139,7 @@ TenantBook is engineered as a high-concurrency, multi-tenant SaaS booking platfo
 - **Diagnostic**: `RuntimeError: Event loop is closed` during consecutive async tests.
 - **Root Cause**: The default SQLAlchemy `engine` created at import time held pooled connections in `AsyncAdaptedQueuePool`. When pytest-asyncio created a new event loop for each test, existing connections in the pool attempted to communicate over a closed event loop.
 - **Resolution**:
-  In `tests/test_auth_and_rbac.py`, configured a test engine with `pool.NullPool` and overrode `app.dependency_overrides[get_db]`.
+  In `tests/test_auth_and_rbac.py` and `tests/test_reminders_task.py`, configured a test engine with `pool.NullPool` and overrode `app.dependency_overrides[get_db]`.
 
 ### Error 4: FastAPI `_IncludedRouter` Attribute Error in Route Listing
 - **Diagnostic**: `AttributeError: '_IncludedRouter' object has no attribute 'path'`.
@@ -178,26 +153,40 @@ TenantBook is engineered as a high-concurrency, multi-tenant SaaS booking platfo
 - **Resolution**:
   Added dynamic `PROJECT_ROOT` path insertion to `sys.path` and an `if __name__ == "__main__": sys.exit(pytest.main([__file__, "-v"]))` entrypoint at the bottom of the test file.
 
+### Error 6: `RuntimeError: asyncio.run() cannot be called from a running event loop` in Task Execution
+- **Diagnostic**: Running synchronous Celery task inside an async test or async context raised `RuntimeError`.
+- **Root Cause**: Calling `asyncio.run()` when an event loop is already active on the current thread is disallowed by Python's asyncio runtime.
+- **Resolution**:
+  Implemented `_run_coroutine_safely` in `tasks/reminders.py` using `concurrent.futures.ThreadPoolExecutor` when an active loop is detected, executing the async DB query on an isolated worker thread.
+
+### Error 7: `Argument missing for parameter "appointment_id"` in `test_reminders_task.py`
+- **Diagnostic**: Type checker reported `Argument missing for parameter "appointment_id"` on direct test call `send_reminder(appt_id)`.
+- **Root Cause**: `@celery_app.task(bind=True)` declares `def send_reminder(self: Task, appointment_id: int)`. Static type analyzers do not understand that Celery's runtime wraps and supplies `self` automatically when invoking the task, treating a single passed argument as `self` and reporting `appointment_id` missing.
+- **Resolution**: Kept `bind=True` with `self: Task` in `tasks/reminders.py` and added `# type: ignore` to direct task call sites in `tests/test_reminders_task.py`.
+
 ### Database Maintenance: Test Data Cleanup Script (`test1.py`)
 - **Action**: Created async database maintenance script in `test1.py` to identify and cascade-delete all test-generated tenants, accounts, and stray records, verifying a clean demo state.
-- **Result**: Successfully pruned 31+ test tenants and restored clean demo state containing only official seed data (Glow Hair Salon & Zen Wellness Spa).
+- **Result**: Successfully pruned test tenants and restored clean demo state containing only official seed data (Glow Hair Salon & Zen Wellness Spa).
 
 ---
-
-
 
 ## 5. Test Suite & Validation Matrix
 
 ```powershell
-.\.venv\Scripts\pytest tests/test_auth_and_rbac.py -v
+.\.venv\Scripts\pytest tests/ -v
 ```
 
-| Test Case | Method & Endpoint | Expected Result | Status |
-| :--- | :--- | :--- | :--- |
-| `test_health_check` | `GET /health` | Status 200, `db: true` | ✅ PASSED |
-| `test_auth_signup_success` | `POST /auth/signup` | Status 201, valid JWT, role `owner` | ✅ PASSED |
-| `test_auth_signup_duplicate_email` | `POST /auth/signup` | Status 400, "already exists" | ✅ PASSED |
-| `test_auth_login_and_me` | `POST /auth/login` & `GET /auth/me` | Status 200, JWT token issued, profile returned | ✅ PASSED |
-| `test_rbac_service_deletion_and_guard` | `DELETE /services/{id}` | Staff $\rightarrow$ **403 Forbidden**; Owner $\rightarrow$ **204 No Content** | ✅ PASSED |
+| Test File | Test Case | Description | Expected Result | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| `test_auth_and_rbac.py` | `test_health_check` | Health check endpoint | Status 200, `db: true` | ✅ PASSED |
+| `test_auth_and_rbac.py` | `test_auth_signup_success` | Multi-tenant owner signup | Status 201, valid JWT, role `owner` | ✅ PASSED |
+| `test_auth_and_rbac.py` | `test_auth_signup_duplicate_email` | Duplicate email rejection | Status 400, "already exists" | ✅ PASSED |
+| `test_auth_and_rbac.py` | `test_auth_login_and_me` | User login and profile retrieval | Status 200, JWT token issued, profile returned | ✅ PASSED |
+| `test_auth_and_rbac.py` | `test_rbac_service_deletion_and_guard` | RBAC service deletion permission guard | Staff $\rightarrow$ **403 Forbidden**; Owner $\rightarrow$ **204 No Content** | ✅ PASSED |
+| `test_reminders_task.py` | `test_celery_configuration` | Celery broker, JSON serializer & UTC timezone | Config matches JSON serializer & registered tasks | ✅ PASSED |
+| `test_reminders_task.py` | `test_send_reminder_success` | Confirmed appointment reminder dispatch | Returns `status: "sent"`, populated message payload | ✅ PASSED |
+| `test_reminders_task.py` | `test_send_reminder_cancelled_appointment` | Cancelled appointment reminder filter | Returns `status: "skipped"`, reason "cancelled" | ✅ PASSED |
+| `test_reminders_task.py` | `test_send_reminder_non_existent` | Missing appointment ID handling | Returns `status: "skipped"`, reason "does not exist" | ✅ PASSED |
 
-**Summary**: 5 passed in 40.20s. Schema integrity, tenant isolation, and RBAC guards verified.
+**Summary**: 9 passed in 57.21s. Schema integrity, tenant isolation, RBAC guards, and Celery background task processing verified.
+

@@ -91,6 +91,13 @@ uvicorn main.py:app --reload --port 8000
 - **ReDoc**: [http://127.0.0.1:8000/redoc](http://127.0.0.1:8000/redoc)
 - **Health Check**: [http://127.0.0.1:8000/health](http://127.0.0.1:8000/health)
 
+### 6. Start Celery Background Worker (Optional / Async Tasks)
+```bash
+# Start Celery worker for appointment reminders
+celery -A tasks.celery_app worker --loglevel=info
+```
+
+
 ---
 
 ## 📂 Project Directory Layout
@@ -153,8 +160,10 @@ Default password for all demo accounts: `Password123!`
 Run the automated test suite with `pytest`:
 
 ```bash
-pytest tests/test_auth_and_rbac.py -v
+pytest tests/ -v
 ```
+*(or run individual test files like `pytest tests/test_reminders_task.py -v`)*
+
 
 ---
 
