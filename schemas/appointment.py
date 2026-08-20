@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 from uuid import UUID
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, EmailStr
 
 from models.appointment import AppointmentStatus
 from schemas.client import ClientResponse
@@ -21,6 +21,18 @@ class AppointmentBase(BaseModel):
 class AppointmentCreate(AppointmentBase):
     tenant_id: Optional[UUID] = None
     status: AppointmentStatus = Field(default=AppointmentStatus.PENDING)
+
+
+class PublicAppointmentCreate(BaseModel):
+    tenant_id: UUID
+    service_id: int
+    user_id: int = Field(..., description="Staff member assigned to the appointment")
+    client_name: str = Field(..., min_length=1, max_length=100)
+    client_email: EmailStr
+    client_phone: Optional[str] = Field(None, max_length=20)
+    start_time: datetime
+    end_time: Optional[datetime] = None
+    notes: Optional[str] = Field(None, max_length=500)
 
 
 class AppointmentUpdate(BaseModel):

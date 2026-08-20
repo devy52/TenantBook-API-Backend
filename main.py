@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from core.database import engine, get_db
+from core.exceptions import register_exception_handlers
 
 
 # ── Lifespan (startup / shutdown) ─────────────────────────────────────────────
@@ -33,6 +34,9 @@ app = FastAPI(
     openapi_url="/openapi.json",
     lifespan=lifespan,
 )
+
+# ── Centralized Exception Handlers ────────────────────────────────────────────
+register_exception_handlers(app)
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
 app.add_middleware(

@@ -106,20 +106,47 @@ celery -A tasks.celery_app worker --loglevel=info
 tenant_book/
 ├── alembic/              # Database migration environment & versions
 ├── app/                  # Application package
-│   └── api/              # API route handlers & deps (auth.py, services.py, deps.py)
-├── core/                 # Config (config.py), DB Engine (database.py), Security (security.py)
+│   └── api/              # API route handlers & deps (auth.py, services.py, appointments.py, deps.py)
+├── core/                 # Config (config.py), DB Engine (database.py), Security (security.py), Exceptions (exceptions.py), Rate Limiter (rate_limiter.py)
 ├── models/               # SQLAlchemy ORM models (Tenant, User, Client, Service, Appointment)
 ├── schemas/              # Pydantic validation & serialization models
 ├── repositories/         # Data access layer
 ├── services/             # Business logic layer
 ├── tasks/                # Celery background tasks
-├── tests/                # Automated pytest suite (test_auth_and_rbac.py)
+├── tests/                # Automated pytest suite (26 passing tests)
 ├── docker-compose.yml    # PostgreSQL and Redis services
 ├── LOGS.md               # Detailed engineering log & historical changelog
 ├── main.py               # FastAPI application entrypoint
 ├── requirements.txt      # Python dependencies
 └── seed.py               # Database seeder script
 ```
+
+---
+
+## 🛡️ Centralized Exception & Error Handling
+
+All domain errors, validation failures, and HTTP exceptions are caught and formatted into a uniform JSON error envelope:
+
+```json
+{
+  "error": {
+    "code": "NOT_FOUND",
+    "message": "Resource not found",
+    "details": null
+  }
+}
+```
+
+### Supported Custom Domain Exceptions (`core/exceptions.py`):
+- `NotFoundError` $\rightarrow$ HTTP 404, `code: "NOT_FOUND"`
+- `ConflictError` $\rightarrow$ HTTP 409, `code: "CONFLICT"`
+- `ValidationError` $\rightarrow$ HTTP 422, `code: "VALIDATION_ERROR"`
+- `UnauthorizedError` $\rightarrow$ HTTP 401, `code: "UNAUTHORIZED"`
+- `ForbiddenError` $\rightarrow$ HTTP 403, `code: "FORBIDDEN"`
+- `RateLimitExceededError` $\rightarrow$ HTTP 429, `code: "RATE_LIMIT_EXCEEDED"`
+- `AppException` $\rightarrow$ Custom base exception with status code, code, and details
+
+All handlers are registered at application startup via `register_exception_handlers(app)`.
 
 ---
 
@@ -138,6 +165,7 @@ tenant_book/
 | `DELETE` | `/services/{id}` | **`owner` only** | **Role-guarded**: delete service (staff returns 403) |
 | `GET` | `/tenants` | Authenticated | Manage tenant settings |
 | `GET` | `/appointments` | Authenticated | Appointment booking management |
+| `POST` | `/appointments/public` | **Public (Rate Limited)** | **Token-Bucket Rate Limited**: Customer booking endpoint keyed by `tenant_id` with auto client creation & Celery reminder scheduling |
 | `POST` | `/webhooks` | Public/Signed | External webhook receiver |
 
 ---

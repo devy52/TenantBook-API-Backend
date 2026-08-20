@@ -7,12 +7,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
 from core.database import get_db
+from core.rate_limiter import TokenBucketRateLimiter
+from models.tenant import Tenant
 from models.appointment import Appointment, AppointmentStatus
 from models.client import Client
 from models.service import Service
 from models.user import User
 from schemas.appointment import (
     AppointmentCreate,
+    PublicAppointmentCreate,
     AppointmentResponse,
     AppointmentDetailResponse,
     AppointmentUpdate,
@@ -20,6 +23,131 @@ from schemas.appointment import (
 from tasks.reminders import send_reminder
 
 router = APIRouter(prefix="/appointments", tags=["appointments"])
+booking_rate_limiter = TokenBucketRateLimiter()
+
+
+def get_booking_rate_limiter() -> TokenBucketRateLimiter:
+    return booking_rate_limiter
+
+
+@router.post(
+    "/public",
+    response_model=AppointmentResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Public customer booking with tenant-level token bucket rate limiting",
+)
+async def public_book_appointment(
+    booking_in: PublicAppointmentCreate,
+    db: AsyncSession = Depends(get_db),
+    limiter: TokenBucketRateLimiter = Depends(get_booking_rate_limiter),
+):
+    """
+    Public customer booking endpoint.
+    Protected by an atomic Redis token-bucket rate limiter keyed by `tenant_id`.
+    If rate limit is exceeded, responds with HTTP 429 Too Many Requests and Retry-After headers.
+    """
+    # 1. Enforce Token Bucket Rate Limit per tenant_id
+    rate_res = limiter.check_rate_limit(tenant_id=booking_in.tenant_id)
+    if not rate_res.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Rate limit exceeded for tenant. Please try again in {rate_res.retry_after} seconds.",
+            headers={
+                "Retry-After": str(rate_res.retry_after),
+                "X-RateLimit-Limit": str(rate_res.capacity),
+                "X-RateLimit-Remaining": str(int(rate_res.remaining)),
+                "X-RateLimit-Reset": str(rate_res.retry_after),
+            },
+        )
+
+    # 2. Validate Tenant exists and is active
+    tenant_res = await db.execute(
+        select(Tenant).where(Tenant.id == booking_in.tenant_id, Tenant.is_active == True)
+    )
+    tenant = tenant_res.scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Tenant '{booking_in.tenant_id}' not found or inactive",
+        )
+
+    # 3. Validate Service exists and belongs to this tenant
+    service_res = await db.execute(
+        select(Service).where(
+            Service.id == booking_in.service_id,
+            Service.tenant_id == booking_in.tenant_id,
+            Service.is_active == True,
+        )
+    )
+    service = service_res.scalar_one_or_none()
+    if not service:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Service with id {booking_in.service_id} not found in this tenant",
+        )
+
+    # 4. Validate Staff user exists and belongs to this tenant
+    staff_res = await db.execute(
+        select(User).where(
+            User.id == booking_in.user_id,
+            User.tenant_id == booking_in.tenant_id,
+            User.is_active == True,
+        )
+    )
+    staff = staff_res.scalar_one_or_none()
+    if not staff:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Staff user with id {booking_in.user_id} not found in this tenant",
+        )
+
+    # 5. Find or auto-provision Client under this tenant
+    client_res = await db.execute(
+        select(Client).where(
+            Client.tenant_id == booking_in.tenant_id,
+            Client.email == booking_in.client_email,
+        )
+    )
+    client = client_res.scalar_one_or_none()
+    if not client:
+        client = Client(
+            tenant_id=booking_in.tenant_id,
+            name=booking_in.client_name,
+            email=booking_in.client_email,
+            phone=booking_in.client_phone,
+        )
+        db.add(client)
+        await db.flush()
+    else:
+        client.name = booking_in.client_name
+        if booking_in.client_phone:
+            client.phone = booking_in.client_phone
+        await db.flush()
+
+    # 6. Calculate end_time if not explicitly provided
+    start_time = booking_in.start_time
+    end_time = booking_in.end_time or (start_time + timedelta(minutes=service.duration))
+
+    # 7. Create Appointment
+    appointment = Appointment(
+        tenant_id=booking_in.tenant_id,
+        client_id=client.id,
+        service_id=booking_in.service_id,
+        user_id=booking_in.user_id,
+        start_time=start_time,
+        end_time=end_time,
+        status=AppointmentStatus.CONFIRMED,
+        notes=booking_in.notes,
+    )
+    db.add(appointment)
+    await db.commit()
+    await db.refresh(appointment)
+
+    # 8. Schedule Celery reminder task 24 hours prior to appointment start
+    reminder_eta = appointment.start_time - timedelta(hours=24)
+    send_reminder.apply_async(args=[appointment.id], eta=reminder_eta)  # type: ignore
+
+    return appointment
 
 
 @router.post(

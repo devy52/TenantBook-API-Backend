@@ -194,6 +194,50 @@ TenantBook is engineered as a high-concurrency, multi-tenant SaaS booking platfo
     3. Restarted worker container with `docker compose start worker` $\rightarrow$ Worker came up cleanly.
     4. Triggered duplicate task execution $\rightarrow$ Idempotency guard skipped execution (`status: 'skipped'`, reason: `Reminder already dispatched (idempotency)`), confirming zero lost tasks and zero duplicate deliveries.
 
+### Phase 9: Redis Token-Bucket Rate Limiter & Public Booking Endpoint
+- **Objective**: Implement an atomic Redis token-bucket rate limiter keyed by `tenant_id` guarding the public booking endpoint (`POST /appointments/public`). Protects against burst requests and multi-tenant resource starvation, returning `HTTP 429 Too Many Requests` with standard rate limit headers (`Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`).
+- **Actions Taken**:
+  - **Rate Limiter Configuration (`core/config.py`)**:
+    - Added `RATE_LIMIT_BOOKING_CAPACITY = 10` (maximum burst tokens per tenant).
+    - Added `RATE_LIMIT_BOOKING_REFILL_RATE = 0.5` (refill tokens added per second = 1 token every 2 seconds).
+  - **Atomic Lua Token-Bucket Engine (`core/rate_limiter.py`)**:
+    - Created `TokenBucketRateLimiter` executing an atomic Lua script (`TOKEN_BUCKET_LUA_SCRIPT`) directly inside Redis.
+    - Evaluates elapsed time, token replenishment (`math.min(capacity, tokens + (elapsed * refill_rate))`), token consumption, dynamic key TTL (`EXPIRE`), and `retry_after` calculation atomically in a single network round-trip.
+    - Formats floating point values with `string.format("%.6f", ...)` and `f"{val:.6f}"` to prevent scientific notation formatting incompatibilities in serverless Redis runtimes (Upstash).
+    - Implemented fail-open fallback mechanism if Redis is temporarily unreachable.
+  - **Public Booking Schema & Route (`schemas/appointment.py`, `app/api/appointments.py`)**:
+    - Added `PublicAppointmentCreate` schema accepting customer booking parameters without requiring authorization tokens.
+    - Added `POST /appointments/public` endpoint guarded by `get_booking_rate_limiter` dependency.
+    - Rate limit exceeded raises `HTTPException(429)` populated with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` response headers.
+    - Validates tenant, service, and staff records. Automatically finds or creates the customer `Client` record, computes `end_time` from service duration, persists the appointment, and schedules Celery 24h reminder notification.
+  - **Comprehensive Automated Test Suite (`tests/test_public_booking_rate_limit.py`)**:
+    - `test_public_booking_success`: Unauthenticated customer booking with auto client upsert & Celery reminder dispatch.
+    - `test_token_bucket_burst_rate_limiting`: Exhausting capacity triggers HTTP 429 with `Retry-After` header verification.
+    - `test_token_bucket_refills_mechanics`: Direct unit test verifying continuous token refill over simulated time.
+    - `test_multi_tenant_rate_limit_isolation`: Exhausting Tenant A's tokens has zero effect on Tenant B's rate limit budget.
+  - **Redis Test Data Auto-Purge (`tests/conftest.py`)**:
+    - Implemented `_cleanup_redis_test_data()` purging `reminder:*`, `celery-task-meta-*`, and `rate_limit:*` keys on fixture teardown and session finish.
+
+### Phase 10: Centralized Exception Hierarchy & Uniform Error Handlers
+- **Objective**: Implement standard custom domain exceptions (`AppException`, `NotFoundError`, `ConflictError`, `ValidationError`, `UnauthorizedError`, `ForbiddenError`, `RateLimitExceededError`) and centralized FastAPI exception handlers returning a uniform JSON envelope: `{"error": {"code": "...", "message": "...", "details": ...}}`.
+- **Actions Taken**:
+  - **Exception Hierarchy (`core/exceptions.py`)**:
+    - Created `AppException` base class with `code`, `message`, `status_code`, `details`, and `headers`.
+    - Created `NotFoundError` (HTTP 404, code `NOT_FOUND`).
+    - Created `ConflictError` (HTTP 409, code `CONFLICT`).
+    - Created `ValidationError` (HTTP 422, code `VALIDATION_ERROR`).
+    - Created `UnauthorizedError` (HTTP 401, code `UNAUTHORIZED`).
+    - Created `ForbiddenError` (HTTP 403, code `FORBIDDEN`).
+    - Created `RateLimitExceededError` (HTTP 429, code `RATE_LIMIT_EXCEEDED`).
+  - **Centralized Exception Handlers (`core/exceptions.py`, `main.py`)**:
+    - `app_exception_handler`: Formats all `AppException` subclasses into `{"error": {"code": exc.code, "message": exc.message, ...}}`.
+    - `http_exception_handler`: Intercepts `StarletteHTTPException` / `FastAPI HTTPException` and translates them into uniform `{ "error": { "code": ..., "message": ... } }` envelopes.
+    - `validation_exception_handler`: Converts FastAPI/Pydantic `RequestValidationError` into uniform error envelopes with field-level details.
+    - `generic_exception_handler`: Catches unhandled 500 exceptions, logs the traceback, and returns a clean `{ "error": { "code": "INTERNAL_SERVER_ERROR", "message": "An internal server error occurred." } }`.
+    - `register_exception_handlers(app)`: Injected directly into `main.py` at application startup.
+  - **Automated Test Suite (`tests/test_exceptions.py`)**:
+    - Added 9 unit tests covering 404, 409, 422 (custom & Pydantic), 401, 403, 429 (with headers), standard HTTPException, and unhandled 500 error envelopes.
+
 ---
 
 ## 5. Test Suite & Validation Matrix
@@ -210,6 +254,19 @@ TenantBook is engineered as a high-concurrency, multi-tenant SaaS booking platfo
 | `test_auth_and_rbac.py` | `test_auth_signup_duplicate_email` | Duplicate email rejection | Status 400, "already exists" | ✅ PASSED |
 | `test_auth_and_rbac.py` | `test_auth_login_and_me` | User login and profile retrieval | Status 200, JWT token issued, profile returned | ✅ PASSED |
 | `test_auth_and_rbac.py` | `test_rbac_service_deletion_and_guard` | RBAC service deletion permission guard | Staff $\rightarrow$ **403 Forbidden**; Owner $\rightarrow$ **204 No Content** | ✅ PASSED |
+| `test_exceptions.py` | `test_not_found_error_handler` | NotFoundError exception handling | Status 404, `code: NOT_FOUND` | ✅ PASSED |
+| `test_exceptions.py` | `test_conflict_error_handler` | ConflictError exception handling | Status 409, `code: CONFLICT` | ✅ PASSED |
+| `test_exceptions.py` | `test_validation_error_custom_handler` | ValidationError exception handling | Status 422, `code: VALIDATION_ERROR` | ✅ PASSED |
+| `test_exceptions.py` | `test_unauthorized_error_handler` | UnauthorizedError exception handling | Status 401, `code: UNAUTHORIZED` | ✅ PASSED |
+| `test_exceptions.py` | `test_forbidden_error_handler` | ForbiddenError exception handling | Status 403, `code: FORBIDDEN` | ✅ PASSED |
+| `test_exceptions.py` | `test_rate_limit_exceeded_error_handler` | RateLimitExceededError exception handling | Status 429, `code: RATE_LIMIT_EXCEEDED` & Retry-After | ✅ PASSED |
+| `test_exceptions.py` | `test_fastapi_http_exception_uniform_envelope` | Standard HTTPException conversion | Status 404, uniform error envelope | ✅ PASSED |
+| `test_exceptions.py` | `test_pydantic_request_validation_error_handler` | Pydantic RequestValidationError conversion | Status 422, `code: VALIDATION_ERROR` & details list | ✅ PASSED |
+| `test_exceptions.py` | `test_unhandled_crash_generic_handler` | Unhandled 500 error fallback | Status 500, `code: INTERNAL_SERVER_ERROR` | ✅ PASSED |
+| `test_public_booking_rate_limit.py` | `test_public_booking_success` | Public customer booking & client auto-creation | Status 201, client auto-created, Celery reminder scheduled | ✅ PASSED |
+| `test_public_booking_rate_limit.py` | `test_token_bucket_burst_rate_limiting` | Token bucket capacity exhaustion | Status 429, `Retry-After`, `X-RateLimit-*` headers | ✅ PASSED |
+| `test_public_booking_rate_limit.py` | `test_token_bucket_refills_mechanics` | Continuous token replenishment unit mechanics | Tokens replenish over time, allow after wait | ✅ PASSED |
+| `test_public_booking_rate_limit.py` | `test_multi_tenant_rate_limit_isolation` | Cross-tenant rate limit isolation | Tenant A rate-limited $\rightarrow$ Tenant B succeeds | ✅ PASSED |
 | `test_reminders_task.py` | `test_celery_configuration` | Celery broker, JSON serializer & UTC timezone | Config matches JSON serializer & registered tasks | ✅ PASSED |
 | `test_reminders_task.py` | `test_send_reminder_success` | Confirmed appointment reminder dispatch | Returns `status: "sent"`, populated message payload | ✅ PASSED |
 | `test_reminders_task.py` | `test_send_reminder_cancelled_appointment` | Cancelled appointment reminder filter | Returns `status: "skipped"`, reason "cancelled" | ✅ PASSED |
@@ -218,5 +275,7 @@ TenantBook is engineered as a high-concurrency, multi-tenant SaaS booking platfo
 | `test_worker_resilience.py` | `test_reminder_idempotency_deduplication` | Deduplication on double execution | 1st run: `sent`; 2nd run: `skipped (idempotency)` | ✅ PASSED |
 | `test_worker_resilience.py` | `test_near_future_appointment_and_worker_resilience` | Worker mid-task crash and recovery simulation | Unacknowledged task completes on restart without loss | ✅ PASSED |
 
-**Summary**: 13 passed in 160.03s. Full test suite passing across auth, appointments, services, reminders, Docker worker background service, and crash resilience.
+**Summary**: 26 passed in 235.12s. Full test suite passing 100% across authentication, appointments, RBAC guards, centralized exceptions and error envelopes, Celery reminders, Docker worker background service, worker crash resilience, and multi-tenant token-bucket rate limiting.
+
+
 

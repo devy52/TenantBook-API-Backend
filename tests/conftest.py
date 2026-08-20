@@ -90,7 +90,11 @@ def _cleanup_redis_test_data():
         if settings.REDIS_URL.startswith("rediss://"):
             kwargs["ssl_cert_reqs"] = None
         r = redis.Redis.from_url(settings.REDIS_URL, **kwargs)
-        keys_to_delete = list(r.scan_iter("reminder:*")) + list(r.scan_iter("celery-task-meta-*"))
+        keys_to_delete = (
+            list(r.scan_iter("reminder:*"))
+            + list(r.scan_iter("celery-task-meta-*"))
+            + list(r.scan_iter("rate_limit:*"))
+        )
         if keys_to_delete:
             r.delete(*keys_to_delete)
     except Exception:

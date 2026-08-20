@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     # ── Redis / Celery ────────────────────────────────────────────────────────
     REDIS_URL: str = "redis://localhost:6379/0"
 
+    # ── Rate Limiting (Token-Bucket) ──────────────────────────────────────────
+    RATE_LIMIT_BOOKING_CAPACITY: int = 10  # Max burst tokens per tenant
+    RATE_LIMIT_BOOKING_REFILL_RATE: float = 0.5  # Tokens refilled per second (e.g. 30 requests/minute)
+
     # ── JWT ───────────────────────────────────────────────────────────────────
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
