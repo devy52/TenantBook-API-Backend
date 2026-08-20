@@ -22,6 +22,28 @@ services:
       - .:/app          # hot-reload: mounts local source into container
     restart: unless-stopped
 
+  # ── Celery Background Worker ────────────────────────────────────────────────
+  worker:
+    build:
+      context: .
+      target: development
+    container_name: tenant_book_worker
+    command: celery -A tasks.celery_app worker --loglevel=info
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://tenant_user:tenant_pass@postgres:5432/tenant_book
+      REDIS_URL: redis://redis:6379/0
+      ENV: development
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - .:/app          # hot-reload: mounts local source into container
+    restart: unless-stopped
+
   # ── PostgreSQL ───────────────────────────────────────────────────────────────
   postgres:
     image: postgres:16-alpine

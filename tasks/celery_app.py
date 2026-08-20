@@ -23,7 +23,16 @@ celery_app.conf.update(
     task_time_limit=300,  # 5 minutes hard limit
     worker_prefetch_multiplier=1,
     broker_connection_retry_on_startup=True,
+    task_acks_late=True,                 # Only ACK task after execution completes
+    task_reject_on_worker_lost=True,      # Reject and requeue task if worker is killed mid-task
 )
+
+if settings.REDIS_URL.startswith("rediss://"):
+    import ssl
+    celery_app.conf.update(
+        broker_use_ssl={"ssl_cert_reqs": ssl.CERT_NONE},
+        redis_backend_use_ssl={"ssl_cert_reqs": ssl.CERT_NONE},
+    )
 
 if __name__ == "__main__":
     celery_app.start()

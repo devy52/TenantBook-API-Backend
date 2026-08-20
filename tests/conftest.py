@@ -2,7 +2,9 @@ import asyncio
 import concurrent.futures
 import sys
 from pathlib import Path
+from typing import Any, Dict
 import pytest
+import redis
 from sqlalchemy import select, delete, pool
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 
@@ -78,11 +80,33 @@ async def _async_cleanup_test_data():
         await engine.dispose()
 
 
+def _cleanup_redis_test_data():
+    """
+    Purges test keys (reminder idempotency locks, Celery results) from Redis
+    after test execution to guarantee test isolation.
+    """
+    try:
+        kwargs: Dict[str, Any] = {"socket_connect_timeout": 2}
+        if settings.REDIS_URL.startswith("rediss://"):
+            kwargs["ssl_cert_reqs"] = None
+        r = redis.Redis.from_url(settings.REDIS_URL, **kwargs)
+        keys_to_delete = list(r.scan_iter("reminder:*")) + list(r.scan_iter("celery-task-meta-*"))
+        if keys_to_delete:
+            r.delete(*keys_to_delete)
+    except Exception:
+        # Gracefully proceed if Redis is unreachable in disconnected environments
+        pass
+
+
 def run_cleanup_sync():
     """
-    Safely executes the async cleanup routine from either synchronous test runners
-    or active running asyncio event loops.
+    Safely executes the database and Redis cleanup routines from either
+    synchronous test runners or active running asyncio event loops.
     """
+    # 1. Purge Redis test keys
+    _cleanup_redis_test_data()
+
+    # 2. Purge PostgreSQL test records
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:

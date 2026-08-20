@@ -3,6 +3,7 @@ import concurrent.futures
 import logging
 from typing import Any, Dict
 from celery import Task
+import redis
 from sqlalchemy import select, pool
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
@@ -12,6 +13,23 @@ from models.appointment import Appointment, AppointmentStatus
 from tasks.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
+
+
+def _check_and_mark_dispatched(appointment_id: int) -> bool:
+    """
+    Checks if a reminder was already dispatched for this appointment in Redis.
+    Returns True if this is the first execution (claim acquired), or False if already sent (duplicate).
+    Gracefully returns True if Redis is unreachable in disconnected test environments.
+    """
+    try:
+        kwargs: Dict[str, Any] = {"decode_responses": True, "socket_connect_timeout": 3}
+        if settings.REDIS_URL.startswith("rediss://"):
+            kwargs["ssl_cert_reqs"] = None
+        r = redis.Redis.from_url(settings.REDIS_URL, **kwargs)
+        return bool(r.set(f"reminder:sent:{appointment_id}", "1", nx=True, ex=604800))
+    except Exception as exc:
+        logger.warning(f"Could not connect to Redis for idempotency check ({exc}); proceeding.")
+        return True
 
 
 async def _fetch_and_dispatch_reminder(appointment_id: int) -> Dict[str, Any]:
@@ -56,6 +74,15 @@ async def _fetch_and_dispatch_reminder(appointment_id: int) -> Dict[str, Any]:
                 "status": "skipped",
                 "appointment_id": appointment_id,
                 "reason": "Appointment is cancelled",
+            }
+
+        # Idempotency check: prevent duplicate reminder dispatch
+        if not _check_and_mark_dispatched(appointment_id):
+            logger.info(f"[REMINDER] Reminder for appointment {appointment_id} was already dispatched. Skipping duplicate.")
+            return {
+                "status": "skipped",
+                "appointment_id": appointment_id,
+                "reason": "Reminder already dispatched (idempotency)",
             }
 
         client_name = appointment.client.name if appointment.client else "Valued Client"

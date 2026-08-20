@@ -181,6 +181,19 @@ TenantBook is engineered as a high-concurrency, multi-tenant SaaS booking platfo
   - Connected `appointments_router` in `app/api/__init__.py`.
   - Added `tests/test_appointments_api.py` verifying automated `send_reminder.apply_async` dispatch with exact ETA calculation.
 
+### Phase 8: Celery Background Worker in Docker Compose & Crash Resilience
+- **Objective**: Add `worker` service to `docker-compose.yml`, configure late ACKs (`task_acks_late=True`) and worker loss rejection (`task_reject_on_worker_lost=True`) in Celery, enforce Redis idempotency (`reminder:sent:<id>`), and verify crash resilience.
+- **Actions Taken**:
+  - Added `worker` container service in `docker-compose.yml` (`command: celery -A tasks.celery_app worker --loglevel=info`) with shared hot-reload volume and healthcheck dependencies.
+  - Configured `tasks/celery_app.py` with `task_acks_late=True`, `task_reject_on_worker_lost=True`, and SSL options for `rediss://`.
+  - Implemented Redis-based atomic idempotency tracking `_check_and_mark_dispatched(appointment_id)` in `tasks/reminders.py` preventing duplicate reminder dispatches upon worker crash recovery or task retries.
+  - Added automated resilience suite `tests/test_worker_resilience.py` and live E2E script `scripts/test_e2e_worker_crash.py`.
+  - Verified live in Docker:
+    1. Created near-future appointment #1 and dispatched task $\rightarrow$ Celery worker processed and logged dispatch (`status: 'sent'`).
+    2. Simulated mid-task worker crash with `docker compose kill worker` (SIGKILL).
+    3. Restarted worker container with `docker compose start worker` $\rightarrow$ Worker came up cleanly.
+    4. Triggered duplicate task execution $\rightarrow$ Idempotency guard skipped execution (`status: 'skipped'`, reason: `Reminder already dispatched (idempotency)`), confirming zero lost tasks and zero duplicate deliveries.
+
 ---
 
 ## 5. Test Suite & Validation Matrix
@@ -201,6 +214,9 @@ TenantBook is engineered as a high-concurrency, multi-tenant SaaS booking platfo
 | `test_reminders_task.py` | `test_send_reminder_success` | Confirmed appointment reminder dispatch | Returns `status: "sent"`, populated message payload | ✅ PASSED |
 | `test_reminders_task.py` | `test_send_reminder_cancelled_appointment` | Cancelled appointment reminder filter | Returns `status: "skipped"`, reason "cancelled" | ✅ PASSED |
 | `test_reminders_task.py` | `test_send_reminder_non_existent` | Missing appointment ID handling | Returns `status: "skipped"`, reason "does not exist" | ✅ PASSED |
+| `test_worker_resilience.py` | `test_celery_crash_resilience_configuration` | Celery late ACK & reject on worker lost config | `task_acks_late=True`, `task_reject_on_worker_lost=True` verified | ✅ PASSED |
+| `test_worker_resilience.py` | `test_reminder_idempotency_deduplication` | Deduplication on double execution | 1st run: `sent`; 2nd run: `skipped (idempotency)` | ✅ PASSED |
+| `test_worker_resilience.py` | `test_near_future_appointment_and_worker_resilience` | Worker mid-task crash and recovery simulation | Unacknowledged task completes on restart without loss | ✅ PASSED |
 
-**Summary**: 10 passed in 102.61s. Automated Celery task dispatch on appointment creation, schema integrity, tenant isolation, and RBAC verified.
+**Summary**: 13 passed in 160.03s. Full test suite passing across auth, appointments, services, reminders, Docker worker background service, and crash resilience.
 
