@@ -14,6 +14,7 @@ from core.database import get_db
 from core.security import create_access_token, hash_password, verify_password
 from models.tenant import Tenant
 from models.user import User, UserRole
+from schemas.common import ErrorResponse
 from schemas.tenant import TenantResponse
 from schemas.user import SignUpResponse, Token, UserLogin, UserResponse, UserSignUp
 
@@ -57,7 +58,13 @@ def _create_supabase_user(email: str, password: str) -> Optional[str]:
     "/signup",
     response_model=SignUpResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Sign up a new tenant and owner user",
+    summary="Register a new tenant organization and owner",
+    description="Transactionally provisions a new Tenant record and an Owner User account. Returns user profile, tenant details, and an authenticated JWT Bearer token.",
+    responses={
+        201: {"description": "Tenant and owner successfully created", "model": SignUpResponse},
+        400: {"description": "Email or tenant name already exists", "model": ErrorResponse},
+        422: {"description": "Request validation failure", "model": ErrorResponse},
+    },
 )
 async def signup(
     signup_data: UserSignUp,
@@ -147,7 +154,13 @@ async def signup(
 @router.post(
     "/login",
     response_model=Token,
-    summary="Authenticate user and return JWT access token",
+    summary="Authenticate user and issue JWT token",
+    description="Verifies user credentials (email & password), verifies account active status, records login timestamp, and issues a signed JWT Bearer token with embedded tenant context.",
+    responses={
+        200: {"description": "Successfully authenticated", "model": Token},
+        401: {"description": "Invalid credentials or deactivated account", "model": ErrorResponse},
+        422: {"description": "Request validation failure", "model": ErrorResponse},
+    },
 )
 async def login(
     login_data: UserLogin,
@@ -193,6 +206,11 @@ async def login(
     "/me",
     response_model=UserResponse,
     summary="Get current authenticated user profile",
+    description="Decodes the JWT Bearer token and returns the current user profile, role, and tenant organization association.",
+    responses={
+        200: {"description": "Authenticated user profile", "model": UserResponse},
+        401: {"description": "Missing, invalid, or expired JWT token", "model": ErrorResponse},
+    },
 )
 async def get_me(current_user: User = Depends(get_current_user)):
     """

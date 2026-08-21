@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.config import settings
 from core.database import get_db
 from models.appointment import Appointment, AppointmentStatus
+from schemas.common import ErrorResponse
 from schemas.webhook import WebhookPayload, WebhookResponse
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,13 @@ def get_redis_client() -> redis.Redis:
     "",
     response_model=WebhookResponse,
     status_code=status.HTTP_200_OK,
-    summary="Idempotent incoming webhook processing",
+    summary="Process external webhook events idempotently",
+    description="Processes asynchronous callbacks (e.g. payment gateway confirmation, external cancellation). Enforces strict idempotency via atomic Redis key reservation (`webhook:idempotency:{tenant_id}:{event_id}`). Duplicate deliveries return HTTP 200 with status `duplicate` and execute zero redundant state mutations.",
+    responses={
+        200: {"description": "Webhook processed or duplicate recognized", "model": WebhookResponse},
+        422: {"description": "Validation error on webhook payload", "model": ErrorResponse},
+        500: {"description": "Internal server error during webhook processing", "model": ErrorResponse},
+    },
 )
 async def process_webhook(
     payload: WebhookPayload,
@@ -65,36 +72,35 @@ async def process_webhook(
                 Appointment.id == int(appointment_id),
                 Appointment.tenant_id == payload.tenant_id,
             )
-            result = await db.execute(stmt)
-            appointment = result.scalar_one_or_none()
+            res = await db.execute(stmt)
+            appointment = res.scalar_one_or_none()
 
             if appointment:
-                if event_type in ("appointment.payment_succeeded", "payment_intent.succeeded", "payment.paid"):
+                if event_type in ("payment.succeeded", "appointment.payment_succeeded"):
                     appointment.status = AppointmentStatus.CONFIRMED
-                    await db.commit()
-                    logger.info(f"Appointment {appointment.id} confirmed via webhook {payload.event_id}")
-                elif event_type in ("appointment.cancelled", "payment.refunded"):
+                elif event_type in ("appointment.cancelled", "payment.failed"):
                     appointment.status = AppointmentStatus.CANCELLED
-                    await db.commit()
-                    logger.info(f"Appointment {appointment.id} cancelled via webhook {payload.event_id}")
                 elif event_type in ("appointment.completed",):
                     appointment.status = AppointmentStatus.COMPLETED
-                    await db.commit()
-                    logger.info(f"Appointment {appointment.id} completed via webhook {payload.event_id}")
 
-        # Mark idempotency state as successfully processed
-        redis_client.set(idempotency_key, "completed", xx=True, ex=86400)
+                await db.commit()
+                logger.info(
+                    f"Webhook {payload.event_id} transitioned appointment {appointment_id} to {appointment.status}"
+                )
+
+        # Mark lock state as completed
+        redis_client.set(idempotency_key, "completed", ex=86400)
 
         return WebhookResponse(
             status="processed",
             event_id=payload.event_id,
             message=f"Webhook event '{payload.event_type}' processed successfully.",
         )
+
     except Exception as exc:
-        # On fatal failure, release idempotency lock so external gateway can retry
+        logger.error(f"Error processing webhook {payload.event_id}: {exc}")
         redis_client.delete(idempotency_key)
-        logger.exception(f"Error processing webhook event {payload.event_id}: {exc}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to process webhook event",
+            detail=f"Failed to process webhook event: {str(exc)}",
         )

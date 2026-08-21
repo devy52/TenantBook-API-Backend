@@ -9,13 +9,14 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import get_current_user
 from core.database import get_db
-from core.exceptions import ConflictError, NotFoundError, ValidationError
+from core.exceptions import ConflictError, NotFoundError, RateLimitExceededError, ValidationError
 from core.rate_limiter import TokenBucketRateLimiter
 from models.tenant import Tenant
 from models.appointment import Appointment, AppointmentStatus
 from models.client import Client
 from models.service import Service
 from models.user import User
+from schemas.common import ErrorResponse
 from schemas.appointment import (
     AppointmentCreate,
     PublicAppointmentCreate,
@@ -83,7 +84,15 @@ async def check_staff_overlap(
     "/public",
     response_model=AppointmentResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Public customer booking with tenant-level token bucket rate limiting",
+    summary="Public customer booking with rate limiting & double-booking prevention",
+    description="Public customer-facing booking endpoint. Rate-limited via Redis Token Bucket per tenant. Enforces service-layer staff overlap checking and PostgreSQL GiST exclusion constraint defense-in-depth. Automatically creates or updates customer records and dispatches a Celery reminder task.",
+    responses={
+        201: {"description": "Appointment successfully booked", "model": AppointmentResponse},
+        404: {"description": "Tenant, service, or staff not found", "model": ErrorResponse},
+        409: {"description": "Double-booking detected (Staff already booked)", "model": ErrorResponse},
+        422: {"description": "Validation error or inverted time bounds", "model": ErrorResponse},
+        429: {"description": "Rate limit exceeded (Token bucket capacity exhausted)", "model": ErrorResponse},
+    },
 )
 async def public_book_appointment(
     booking_in: PublicAppointmentCreate,
@@ -101,26 +110,23 @@ async def public_book_appointment(
     if not rate_res.allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Rate limit exceeded for tenant. Please try again in {rate_res.retry_after} seconds.",
+            detail=f"Rate limit exceeded for tenant {booking_in.tenant_id}. Try again in {rate_res.retry_after:.2f}s",
             headers={
-                "Retry-After": str(rate_res.retry_after),
+                "Retry-After": str(max(1, int(rate_res.retry_after))),
                 "X-RateLimit-Limit": str(rate_res.capacity),
                 "X-RateLimit-Remaining": str(int(rate_res.remaining)),
-                "X-RateLimit-Reset": str(rate_res.retry_after),
             },
         )
 
-    # 2. Validate Tenant exists and is active
+    # 2. Validate tenant existence and active status
     tenant_res = await db.execute(
         select(Tenant).where(Tenant.id == booking_in.tenant_id, Tenant.is_active == True)
     )
     tenant = tenant_res.scalar_one_or_none()
     if not tenant:
-        raise NotFoundError(
-            message=f"Tenant '{booking_in.tenant_id}' not found or inactive",
-        )
+        raise NotFoundError(message="Tenant organization not found or inactive")
 
-    # 3. Validate Service exists and belongs to this tenant
+    # 3. Validate service existence and active status
     service_res = await db.execute(
         select(Service).where(
             Service.id == booking_in.service_id,
@@ -130,11 +136,9 @@ async def public_book_appointment(
     )
     service = service_res.scalar_one_or_none()
     if not service:
-        raise NotFoundError(
-            message=f"Service with id {booking_in.service_id} not found in this tenant",
-        )
+        raise NotFoundError(message="Service not found or inactive")
 
-    # 4. Validate Staff user exists and belongs to this tenant
+    # 4. Validate staff user existence and tenant association
     staff_res = await db.execute(
         select(User).where(
             User.id == booking_in.user_id,
@@ -144,11 +148,9 @@ async def public_book_appointment(
     )
     staff = staff_res.scalar_one_or_none()
     if not staff:
-        raise NotFoundError(
-            message=f"Staff user with id {booking_in.user_id} not found in this tenant",
-        )
+        raise NotFoundError(message="Assigned staff member not found or inactive")
 
-    # 5. Calculate end_time if not explicitly provided
+    # 5. Compute end_time if not provided based on service duration
     start_time = booking_in.start_time
     end_time = booking_in.end_time or (start_time + timedelta(minutes=service.duration))
 
@@ -161,7 +163,7 @@ async def public_book_appointment(
         end_time=end_time,
     )
 
-    # 7. Find or auto-provision Client under this tenant
+    # 7. Find or create client for this tenant
     client_res = await db.execute(
         select(Client).where(
             Client.tenant_id == booking_in.tenant_id,
@@ -179,17 +181,19 @@ async def public_book_appointment(
         db.add(client)
         await db.flush()
     else:
-        client.name = booking_in.client_name
-        if booking_in.client_phone:
+        # Update name or phone if changed
+        if booking_in.client_name and client.name != booking_in.client_name:
+            client.name = booking_in.client_name
+        if booking_in.client_phone and client.phone != booking_in.client_phone:
             client.phone = booking_in.client_phone
         await db.flush()
 
-    # 8. Create and Persist Appointment (with DB-level constraint fallback)
+    # 8. Create Appointment record (with DB-level GiST exclusion constraint fallback)
     appointment = Appointment(
         tenant_id=booking_in.tenant_id,
         client_id=client.id,
-        service_id=booking_in.service_id,
-        user_id=booking_in.user_id,
+        service_id=service.id,
+        user_id=staff.id,
         start_time=start_time,
         end_time=end_time,
         status=AppointmentStatus.CONFIRMED,
@@ -221,7 +225,15 @@ async def public_book_appointment(
     "",
     response_model=AppointmentResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Create a new appointment and schedule reminder",
+    summary="Create a new appointment (Authenticated)",
+    description="Creates a new appointment for the authenticated tenant. Verifies client, service, and staff validity, applies service-layer overlap check, and schedules a Celery reminder task.",
+    responses={
+        201: {"description": "Appointment created successfully", "model": AppointmentResponse},
+        401: {"description": "Authentication required", "model": ErrorResponse},
+        404: {"description": "Client, service, or staff user not found in current tenant", "model": ErrorResponse},
+        409: {"description": "Double-booking detected (Staff already booked)", "model": ErrorResponse},
+        422: {"description": "Validation error or inverted time bounds", "model": ErrorResponse},
+    },
 )
 async def create_appointment(
     appointment_in: AppointmentCreate,
@@ -311,10 +323,15 @@ async def create_appointment(
 @router.get(
     "",
     response_model=List[AppointmentResponse],
-    summary="List all appointments for the current tenant",
+    summary="List appointments with optional status filtering",
+    description="Retrieves a list of all appointments belonging to the authenticated tenant. Supports filtering by lifecycle status (`?status=confirmed`).",
+    responses={
+        200: {"description": "List of appointments", "model": List[AppointmentResponse]},
+        401: {"description": "Authentication required", "model": ErrorResponse},
+    },
 )
 async def list_appointments(
-    status_filter: Optional[AppointmentStatus] = Query(None, alias="status"),
+    status_filter: Optional[AppointmentStatus] = Query(None, alias="status", description="Filter appointments by status"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -336,7 +353,13 @@ async def list_appointments(
 @router.get(
     "/{appointment_id}",
     response_model=AppointmentDetailResponse,
-    summary="Get appointment details by ID",
+    summary="Get appointment details with eager-loaded relations",
+    description="Retrieves full details of an appointment including joined Client, Service, and Staff User records.",
+    responses={
+        200: {"description": "Detailed appointment object", "model": AppointmentDetailResponse},
+        401: {"description": "Authentication required", "model": ErrorResponse},
+        404: {"description": "Appointment not found in current tenant", "model": ErrorResponse},
+    },
 )
 async def get_appointment(
     appointment_id: int,
@@ -368,7 +391,15 @@ async def get_appointment(
 @router.put(
     "/{appointment_id}",
     response_model=AppointmentResponse,
-    summary="Update an existing appointment",
+    summary="Update or reschedule an appointment",
+    description="Updates appointment details, status, or schedule. Re-evaluates staff overlap availability if time or assigned staff changes.",
+    responses={
+        200: {"description": "Updated appointment object", "model": AppointmentResponse},
+        401: {"description": "Authentication required", "model": ErrorResponse},
+        404: {"description": "Appointment not found in current tenant", "model": ErrorResponse},
+        409: {"description": "Double-booking detected on new schedule time", "model": ErrorResponse},
+        422: {"description": "Validation error", "model": ErrorResponse},
+    },
 )
 async def update_appointment(
     appointment_id: int,
@@ -429,7 +460,13 @@ async def update_appointment(
 @router.delete(
     "/{appointment_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    summary="Delete an appointment",
+    summary="Cancel / Delete an appointment",
+    description="Deletes an appointment from the tenant's schedule.",
+    responses={
+        204: {"description": "Appointment deleted successfully"},
+        401: {"description": "Authentication required", "model": ErrorResponse},
+        404: {"description": "Appointment not found in current tenant", "model": ErrorResponse},
+    },
 )
 async def delete_appointment(
     appointment_id: int,

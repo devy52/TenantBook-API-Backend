@@ -1,0 +1,122 @@
+version: '3.8'
+
+services:
+  # ── Production FastAPI API Web Service ──────────────────────────────────────
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.prod
+      target: production
+    image: tenant_book_api:prod
+    container_name: tenant_book_api_prod
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      - ENV=production
+      - DEBUG=False
+      - APP_NAME=TenantBook API
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-tenant_user}:${POSTGRES_PASSWORD:-tenant_pass}@postgres:5432/${POSTGRES_DB:-tenant_book}
+      - REDIS_URL=redis://redis:6379/0
+      - SECRET_KEY=${SECRET_KEY:-production-jwt-secret-key-please-change}
+      - SUPABASE_URL=${SUPABASE_URL:-}
+      - SUPABASE_KEY=${SUPABASE_KEY:-}
+      - RATE_LIMIT_BOOKING_CAPACITY=10
+      - RATE_LIMIT_BOOKING_REFILL_RATE=0.5
+      - ACCESS_TOKEN_EXPIRE_MINUTES=60
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: always
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - tenantbook_prod_net
+
+  # ── Production Celery Background Worker ─────────────────────────────────────
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.prod
+      target: production
+    image: tenant_book_worker:prod
+    container_name: tenant_book_worker_prod
+    command: celery -A tasks.celery_app worker --loglevel=info --concurrency=4
+    environment:
+      - ENV=production
+      - DEBUG=False
+      - APP_NAME=TenantBook Celery Worker
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-tenant_user}:${POSTGRES_PASSWORD:-tenant_pass}@postgres:5432/${POSTGRES_DB:-tenant_book}
+      - REDIS_URL=redis://redis:6379/0
+      - SECRET_KEY=${SECRET_KEY:-production-jwt-secret-key-please-change}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: always
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - tenantbook_prod_net
+
+  # ── PostgreSQL Database Engine ──────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: tenant_book_postgres_prod
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tenant_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tenant_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-tenant_book}
+    volumes:
+      - postgres_prod_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tenant_user} -d ${POSTGRES_DB:-tenant_book}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: always
+    networks:
+      - tenantbook_prod_net
+
+  # ── Redis In-Memory Cache & Message Broker ──────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: tenant_book_redis_prod
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_prod_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: always
+    networks:
+      - tenantbook_prod_net
+
+volumes:
+  postgres_prod_data:
+    name: tenant_book_postgres_prod_data
+  redis_prod_data:
+    name: tenant_book_redis_prod_data
+
+networks:
+  tenantbook_prod_net:
+    name: tenant_book_prod_network
+    driver: bridge

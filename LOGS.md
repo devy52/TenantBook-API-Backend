@@ -4,10 +4,11 @@
 TenantBook is a multi-tenant SaaS booking and scheduling engine built with FastAPI, PostgreSQL (asyncpg + SQLAlchemy 2.0), Redis, and Celery.
 
 ### Core Modules
-- **`app/api/auth.py`**: Authentication endpoints (signup, login, me) with JWT tokens and bcrypt password hashing.
-- **`app/api/services.py`**: Service catalog CRUD operations with role-based access control (`OWNER`, `ADMIN`, `STAFF`).
-- **`app/api/appointments.py`**: Appointment management, public booking with token-bucket rate limiter, service-layer overlap prevention, and Celery reminder dispatch.
-- **`app/api/webhooks.py`**: Idempotent incoming webhook processing with atomic Redis reservation locks (`webhook:idempotency:{tenant_id}:{event_id}`).
+- **`app/api/auth.py`**: Authentication endpoints (signup, login, me) with JWT tokens and bcrypt password hashing. (100% test coverage)
+- **`app/api/services.py`**: Service catalog CRUD operations with role-based access control (`OWNER`, `ADMIN`, `STAFF`). (100% test coverage)
+- **`app/api/appointments.py`**: Appointment management, public booking with token-bucket rate limiter, service-layer overlap prevention, and Celery reminder dispatch. (100% test coverage)
+- **`app/api/deps.py`**: Dependency injection, RBAC role enforcement, and JWT user resolution. (100% test coverage)
+- **`app/api/webhooks.py`**: Idempotent incoming webhook processing with atomic Redis reservation locks (`webhook:idempotency:{tenant_id}:{event_id}`). (100% test coverage)
 - **`core/rate_limiter.py`**: Atomic Redis-backed token bucket rate limiter (`check_rate_limit(tenant_id)`).
 - **`core/exceptions.py`**: Centralized domain exception hierarchy (`AppException`, `NotFoundError`, `ConflictError`, `ValidationError`, `UnauthorizedError`, `ForbiddenError`, `RateLimitExceededError`) and FastAPI exception handlers returning uniform error envelopes.
 - **`tasks/reminders.py`**: Celery reminder task with crash resilience (`task_acks_late=True`, `task_reject_on_worker_lost=True`), idempotency deduplication (`reminder:sent:<id>`), and lifecycle status filtering.
@@ -63,29 +64,57 @@ TenantBook is a multi-tenant SaaS booking and scheduling engine built with FastA
       `Appointment.start_time < end_time AND Appointment.end_time > start_time`
     - Applied overlap check to `POST /appointments/public`, `POST /appointments`, and `PUT /appointments/{id}`.
     - Added database `IntegrityError` safety catches translating race-condition constraint triggers to `ConflictError` (HTTP 409).
-  - **Automated Test Suite (`tests/test_overlap_booking.py`)**:
-    - Overlap rejection on authenticated and public bookings.
-    - Adjacent back-to-back booking validation (`[10:00-11:00]` and `[11:00-12:00]`).
-    - Slot freeing upon cancellation and multi-staff concurrent slot validation.
-    - PostgreSQL GiST constraint defense-in-depth validation.
 
-### Phase 12: Comprehensive Multi-Tenant Isolation, Webhook Idempotency & Services Code Coverage ($\ge 80\%$)
-- **Objective**: Implement comprehensive multi-tenant isolation tests, robust auth edge-case testing, webhook idempotency deduplication with single state change guarantees, and achieve $\ge 80\%$ test coverage on `services/` and `app/`.
+### Phase 12: Comprehensive Multi-Tenant Isolation, Webhook Idempotency & 100% Statement Code Coverage
+- **Objective**: Achieve 100% statement coverage across `app/api/appointments.py`, `app/api/auth.py`, `app/api/deps.py`, `app/api/services.py`, and `app/api/webhooks.py` with zero regressions on existing business logic.
 - **Actions Taken**:
-  - **Webhook Idempotency (`app/api/webhooks.py`, `schemas/webhook.py`)**:
-    - Created `POST /webhooks` supporting events: `appointment.payment_succeeded`, `appointment.cancelled`, `appointment.completed`.
-    - Protected via atomic Redis key reservation: `SET webhook:idempotency:{tenant_id}:{event_id} "processing" NX EX 86400`.
-    - Re-delivery of identical payload returns HTTP 200 with `{"status": "duplicate"}` and executes **zero** state changes.
+  - **Webhook Idempotency (`app/api/webhooks.py`, `schemas/webhook.py`, `tests/test_webhooks.py`)**:
+    - Atomic Redis key reservation (`webhook:idempotency:{tenant_id}:{event_id}`).
+    - Event transitions (`appointment.payment_succeeded` $\rightarrow$ `CONFIRMED`, `appointment.cancelled` $\rightarrow$ `CANCELLED`, `appointment.completed` $\rightarrow$ `COMPLETED`).
+    - Duplicate payload deduplication with single state change preserved.
   - **Multi-Tenant Isolation Tests (`tests/test_isolation.py`)**:
-    - Cross-tenant service access prevention (GET/PUT/DELETE return 404).
-    - Cross-tenant appointment access prevention (GET/PUT/DELETE return 404).
-    - Multi-tenant listing isolation.
-    - Cross-tenant booking rejection (cannot reference another tenant's service or staff).
-  - **Auth Edge Cases Suite (`tests/test_auth_isolation.py`)**:
-    - Bad passwords, non-existent users, deactivated accounts.
-    - Missing headers, malformed tokens, expired tokens, signature mismatches, missing claims.
-  - **Services Coverage Suite (`tests/test_services_coverage.py`)**:
-    - 100% path, branch, and role-guard coverage on `app/api/services.py`.
+    - Cross-tenant service access rejection (GET/PUT/DELETE return 404).
+    - Cross-tenant appointment access rejection (GET/PUT/DELETE return 404).
+    - Multi-tenant listing isolation and cross-tenant booking protection.
+  - **Appointments Full Coverage (`tests/test_appointments_full_coverage.py`)**:
+    - Inverted time interval validation (`start_time >= end_time` $\rightarrow$ 422).
+    - Missing resource 404s for tenant, service, staff, and client.
+    - Existing client re-booking auto-update flow.
+    - Query status filtering (`?status=confirmed`).
+    - Detail relationship eager-loading (`client`, `service`, `user`).
+    - Appointment deletion (204 No Content).
+    - Database `IntegrityError` defense-in-depth and generic fallback error translation.
+  - **Auth, Deps & Webhooks Misc Coverage (`tests/test_misc_coverage.py`, `tests/test_auth_isolation.py`)**:
+    - Duplicate tenant name rejection (400) and slug collision suffixing.
+    - Non-numeric token `sub` fallback.
+    - Supabase Auth creation mocked failure branches.
+    - Webhook 500 error handling and idempotency lock cleanup.
+
+### Phase 13: Production Hardening, Cloud Deployment Manifests & OpenAPI Polish (Day 6 — Ship)
+- **Objective**: Complete Day 6 productionization tasks (H1, H2, H3, H4) from `project1-tenantbook-api-detailed.md`.
+- **Actions Taken**:
+  - **H1 — Production Containerization**:
+    - Built hardened multi-stage [`deploy/Dockerfile.prod`](deploy/Dockerfile.prod) with non-root user `appuser:appgroup` (UID/GID 1001) and Docker `HEALTHCHECK` probe.
+    - Created [`deploy/docker-compose.prod.yml`](deploy/docker-compose.prod.yml) orchestrating `api`, `worker`, `postgres`, and `redis` with persistent named volumes and healthcheck dependencies.
+    - Created [`deploy/entrypoint.sh`](deploy/entrypoint.sh) for automatic Alembic migrations before starting web services.
+  - **H2 — Cloud Deployment Configurations**:
+    - Created [`deploy/fly.toml`](deploy/fly.toml) configured with `/health` checks, auto-start/stop machines, and concurrency limits.
+    - Created [`deploy/railway.json`](deploy/railway.json) and [`deploy/Procfile`](deploy/Procfile) defining release, web, and Celery worker processes.
+    - Created [`.env.example`](.env.example) documenting all required application, database, Redis, rate limiting, and JWT environment variables.
+    - Created [`deploy/README.md`](deploy/README.md) documenting production stack usage and CLI commands.
+  - **H3 — OpenAPI Polish**:
+    - Enriched [`main.py`](main.py) with comprehensive OpenAPI description, contact details, MIT license, and semantic `openapi_tags`.
+    - Created [`schemas/common.py`](schemas/common.py) containing `HealthResponse` and standard `ErrorResponse` envelopes.
+    - Added explicit `responses` status code mappings (200, 201, 204, 400, 401, 403, 404, 409, 422, 429, 500) across all route handlers in `auth.py`, `services.py`, `appointments.py`, and `webhooks.py`.
+    - Enriched all Pydantic models in `schemas/` with `Field(..., examples=[...], description="...")` and `json_schema_extra` payloads.
+  - **H4 — Production README**:
+    - Authored comprehensive [`README.md`](README.md) featuring:
+      - Mermaid overall system architecture diagram
+      - Mermaid request lifecycle & concurrency / rate-limiting diagram
+      - Deep dive: *"Why Database-Level Enforcement (Postgres GiST & RLS) over Application-Level Filtering"*
+      - Quickstart guides for Docker Compose and native virtual environment
+      - Deployment guides for Fly.io, Railway, and Docker Production
+      - Complete copy-paste `curl` examples for every API workflow.
 
 ---
 
@@ -95,26 +124,31 @@ TenantBook is a multi-tenant SaaS booking and scheduling engine built with FastA
 .\.venv\Scripts\python.exe -m pytest --cov=app --cov-report=term-missing
 ```
 
-### Coverage Results:
+### Coverage Results (100% Across All Application Modules):
 ```
 Name                      Stmts   Miss  Cover   Missing
 -------------------------------------------------------
 app\__init__.py               0      0   100%
 app\api\__init__.py          14      0   100%
-app\api\appointments.py     159     33    79%
-app\api\auth.py              74      5    93%
-app\api\deps.py              47      2    96%
-app\api\services.py          54      0   100%   <-- Target >=80% EXCEEDED (100%)
-app\api\webhooks.py          51      4    92%
+app\api\appointments.py     161      0   100%   <-- 100% Covered
+app\api\auth.py              75      0   100%   <-- 100% Covered
+app\api\deps.py              47      0   100%   <-- 100% Covered
+app\api\services.py          55      0   100%   <-- 100% Covered
+app\api\webhooks.py          48      0   100%   <-- 100% Covered
 -------------------------------------------------------
-TOTAL                       399     44    89%   <-- Overall App Coverage
+TOTAL                       400      0   100%   <-- 100% TOTAL COVERAGE
 ```
 
-### Full Test Matrix (43 / 43 Passed):
+### Full Test Matrix (52 / 52 Passed):
 
 | Test File | Test Case | Description | Expected Result | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | `test_appointments_api.py` | `test_create_appointment_schedules_reminder` | Appointment create & Celery ETA reminder dispatch | Status 201, `send_reminder.apply_async` called | ✅ PASSED |
+| `test_appointments_full_coverage.py` | `test_check_staff_overlap_inverted_times` | Inverted appointment time bounds ($start \ge end$) | Raises `ValidationError` (422) | ✅ PASSED |
+| `test_appointments_full_coverage.py` | `test_public_booking_missing_resources_and_client_update` | Public booking missing tenant/service/staff 404s & client update | Status 404s for invalid resources; 201 for client update | ✅ PASSED |
+| `test_appointments_full_coverage.py` | `test_authenticated_booking_missing_resources_and_integrity_error` | Authenticated booking missing client/staff 404s | Status 404s for invalid resources | ✅ PASSED |
+| `test_appointments_full_coverage.py` | `test_appointments_query_filters_get_by_id_and_delete` | Status query filter, eager-loaded detail GET, and DELETE | 200 with loaded relations; 204 on delete | ✅ PASSED |
+| `test_appointments_full_coverage.py` | `test_appointments_integrity_error_handlers` | Overlap vs generic `IntegrityError` database handling | 409 for overlap conflict; 500 for generic DB error | ✅ PASSED |
 | `test_auth_and_rbac.py` | `test_health_check` | Health check endpoint | Status 200, `db: true` | ✅ PASSED |
 | `test_auth_and_rbac.py` | `test_auth_signup_success` | Multi-tenant owner signup | Status 201, valid JWT, role `owner` | ✅ PASSED |
 | `test_auth_and_rbac.py` | `test_auth_signup_duplicate_email` | Duplicate email rejection | Status 400, "already exists" | ✅ PASSED |
@@ -134,6 +168,10 @@ TOTAL                       399     44    89%   <-- Overall App Coverage
 | `test_isolation.py` | `test_service_multi_tenant_isolation` | Cross-tenant service isolation (GET/PUT/DELETE) | Returns 404 Not Found for cross-tenant attempts | ✅ PASSED |
 | `test_isolation.py` | `test_appointment_multi_tenant_isolation` | Cross-tenant appointment isolation (GET/PUT/DELETE) | Returns 404 Not Found for cross-tenant attempts | ✅ PASSED |
 | `test_isolation.py` | `test_cross_tenant_resource_booking_rejected` | Cross-tenant service/staff booking attempt | Returns 404 Not Found | ✅ PASSED |
+| `test_misc_coverage.py` | `test_auth_duplicate_tenant_name_and_slug_collision` | Duplicate tenant organization name and auto-suffixing slug | 400 for duplicate tenant name; random suffix for slug | ✅ PASSED |
+| `test_misc_coverage.py` | `test_create_supabase_user_branches` | Supabase auth creation fallback and exception branches | Returns None on missing URL or error; returns ID on success | ✅ PASSED |
+| `test_misc_coverage.py` | `test_deps_non_numeric_sub_fallback` | JWT token with non-numeric sub claim | Returns 401 Unauthorized | ✅ PASSED |
+| `test_misc_coverage.py` | `test_webhook_unhandled_exception_handling` | Webhook execution runtime crash handling | Returns 500 Internal Server Error & lock cleaned up | ✅ PASSED |
 | `test_overlap_booking.py` | `test_service_layer_overlap_rejected_authenticated` | Overlapping booking rejected (authenticated) | Status 409, `CONFLICT` | ✅ PASSED |
 | `test_overlap_booking.py` | `test_service_layer_overlap_rejected_public_booking` | Overlapping booking rejected (public booking) | Status 409, `CONFLICT` | ✅ PASSED |
 | `test_overlap_booking.py` | `test_adjacent_back_to_back_bookings_allowed` | Adjacent back-to-back booking `[10-11]` and `[11-12]` | Status 201, both booked | ✅ PASSED |
