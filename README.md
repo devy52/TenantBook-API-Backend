@@ -293,17 +293,27 @@ docker compose -f deploy/docker-compose.prod.yml up -d --build
 
 ---
 
-### 3. Deploying to Railway / Render
+### 3. Deploying to Render
 
-1. **Connect GitHub Repository** to Railway or Render.
-2. The platform uses [`deploy/Dockerfile.prod`](deploy/Dockerfile.prod), [`deploy/railway.json`](deploy/railway.json), and [`deploy/Procfile`](deploy/Procfile).
-3. **Configure Environment Variables** in Railway/Render dashboard:
-   - `DATABASE_URL`: `postgresql+asyncpg://...`
-   - `REDIS_URL`: `rediss://...`
-   - `SECRET_KEY`: `your-secure-secret`
-   - `ENV`: `production`
-   - `DEBUG`: `False`
-4. The deployment pipeline will automatically run `alembic upgrade head` before starting the API server and Celery worker.
+You can deploy using Render's Infrastructure-as-Code Blueprint ([`render.yaml`](render.yaml) or [`deploy/render.yaml`](deploy/render.yaml)) or via the Render Dashboard:
+
+#### Option A: One-Click Blueprint (Recommended)
+1. In the **Render Dashboard**, click **New +** $\rightarrow$ **Blueprint**.
+2. Connect your repository (`https://github.com/devy52/TenantBook-API-Backend`).
+3. Render automatically detects [`render.yaml`](render.yaml) and provisions:
+   - **`tenantbook-api`** (FastAPI Web Service on Docker)
+   - **`tenantbook-celery-worker`** (Background Celery Worker on Docker)
+4. Supply your managed `DATABASE_URL` (e.g. Supabase, Neon, or Render PostgreSQL) and `REDIS_URL` (e.g. Upstash or Render Redis).
+5. Click **Apply**.
+
+#### Option B: Manual Web Service Setup
+1. Click **New +** $\rightarrow$ **Web Service** $\rightarrow$ Connect Repository.
+2. Select **Docker** environment:
+   - **Dockerfile Path**: `deploy/Dockerfile.prod`
+   - **Docker Context**: `.`
+   - **Health Check Path**: `/health`
+3. Add Environment Variables: `DATABASE_URL`, `REDIS_URL`, `SECRET_KEY`, `ENV=production`, `DEBUG=False`.
+4. Click **Deploy Web Service**.
 
 ---
 

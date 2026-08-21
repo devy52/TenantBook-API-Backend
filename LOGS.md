@@ -116,6 +116,21 @@ TenantBook is a multi-tenant SaaS booking and scheduling engine built with FastA
       - Deployment guides for Fly.io, Railway, and Docker Production
       - Complete copy-paste `curl` examples for every API workflow.
 
+### Phase 14: Monorepo Directory Restructuring (`tenant_book_backend` & `tenant_book_frontend`)
+- **Objective**: Organize workspace into separate `tenant_book_backend` and `tenant_book_frontend` directories.
+- **Actions Taken**:
+  - Rebuilt and repaired Python virtual environment (`.venv`) inside `tenant_book_backend` to fix hardcoded absolute binary paths in Windows launcher scripts.
+  - Reinstalled full dependency matrix (`requirements.txt`).
+  - Added root-level `.vscode/settings.json` configuring Python interpreter and analysis paths for multi-folder project root.
+  - Re-verified all 52 tests (52/52 passing with 100% statement coverage on all 400 statements).
+
+### Phase 15: Render Blueprint Deployment Specification
+- **Objective**: Support native Render Infrastructure-as-Code deployment.
+- **Actions Taken**:
+  - Created [`render.yaml`](render.yaml) and [`deploy/render.yaml`](deploy/render.yaml) multi-service Blueprint configuring both `tenantbook-api` Web Service and `tenantbook-celery-worker` Background Worker.
+  - Configured Docker build context `.`, Dockerfile path `deploy/Dockerfile.prod`, and health check path `/health`.
+  - Updated [`deploy/README.md`](deploy/README.md) and master [`README.md`](README.md) with Render deployment walkthroughs.
+
 ---
 
 ## 3. Test Suite & Coverage Report

@@ -13,6 +13,7 @@ deploy/
 ├── entrypoint.sh              # Container startup & automatic Alembic migration runner
 ├── fly.toml                   # Fly.io deployment manifest with health checks
 ├── railway.json               # Railway build & deploy specification
+├── render.yaml                # Render Blueprint multi-service specification
 ├── Procfile                   # Process definitions (web, worker, release) for PaaS
 └── README.md                  # Deployment reference guide
 ```

@@ -1,0 +1,55 @@
+services:
+  # ── FastAPI Web API Service ───────────────────────────────────────────────
+  - type: web
+    name: tenantbook-api
+    runtime: docker
+    dockerfilePath: deploy/Dockerfile.prod
+    dockerContext: .
+    plan: free
+    region: oregon
+    healthCheckPath: /health
+    envVars:
+      - key: ENV
+        value: production
+      - key: DEBUG
+        value: "False"
+      - key: PORT
+        value: "8000"
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_KEY
+        sync: false
+      - key: RATE_LIMIT_BOOKING_CAPACITY
+        value: "10"
+      - key: RATE_LIMIT_BOOKING_REFILL_RATE
+        value: "0.5"
+
+  # ── Celery Background Worker ──────────────────────────────────────────────
+  - type: worker
+    name: tenantbook-celery-worker
+    runtime: docker
+    dockerfilePath: deploy/Dockerfile.prod
+    dockerContext: .
+    dockerCommand: celery -A tasks.celery_app worker --loglevel=info --concurrency=4
+    plan: free
+    region: oregon
+    envVars:
+      - key: ENV
+        value: production
+      - key: DEBUG
+        value: "False"
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: SECRET_KEY
+        fromService:
+          type: web
+          name: tenantbook-api
+          envVarKey: SECRET_KEY
