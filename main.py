@@ -75,7 +75,7 @@ TenantBook is a production-grade multi-tenant booking and appointment scheduling
     openapi_tags=tags_metadata,
     contact={
         "name": "TenantBook Engineering Team",
-        "url": "https://github.com/example/tenant_book",
+        "url": "https://github.com/example/tenant_book_backend",
         "email": "support@tenantbook.dev",
     },
     license_info={
