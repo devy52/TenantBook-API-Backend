@@ -1,12 +1,15 @@
-from datetime import timedelta
+import uuid
+from datetime import datetime, timedelta
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import get_current_user
 from core.database import get_db
+from core.exceptions import ConflictError, NotFoundError, ValidationError
 from core.rate_limiter import TokenBucketRateLimiter
 from models.tenant import Tenant
 from models.appointment import Appointment, AppointmentStatus
@@ -30,6 +33,52 @@ def get_booking_rate_limiter() -> TokenBucketRateLimiter:
     return booking_rate_limiter
 
 
+async def check_staff_overlap(
+    db: AsyncSession,
+    tenant_id: uuid.UUID,
+    user_id: int,
+    start_time: datetime,
+    end_time: datetime,
+    exclude_appointment_id: Optional[int] = None,
+) -> None:
+    """
+    Service-layer overlap check.
+    Ensures the requested staff member (user_id) has no active appointments that overlap with [start_time, end_time).
+    Two intervals [A_start, A_end) and [B_start, B_end) overlap if and only if:
+    A_start < B_end AND A_end > B_start
+    """
+    if start_time >= end_time:
+        raise ValidationError(
+            message="Appointment start_time must be earlier than end_time.",
+            details={"start_time": str(start_time), "end_time": str(end_time)},
+        )
+
+    stmt = select(Appointment).where(
+        Appointment.tenant_id == tenant_id,
+        Appointment.user_id == user_id,
+        Appointment.status.not_in([AppointmentStatus.CANCELLED, AppointmentStatus.RESCHEDULED]),
+        Appointment.start_time < end_time,
+        Appointment.end_time > start_time,
+    )
+    if exclude_appointment_id is not None:
+        stmt = stmt.where(Appointment.id != exclude_appointment_id)
+
+    res = await db.execute(stmt)
+    conflicting = res.scalar_one_or_none()
+    if conflicting:
+        raise ConflictError(
+            message="Staff member is already booked during this time window.",
+            details={
+                "user_id": user_id,
+                "requested_start": str(start_time),
+                "requested_end": str(end_time),
+                "conflicting_appointment_id": conflicting.id,
+                "conflicting_start": str(conflicting.start_time),
+                "conflicting_end": str(conflicting.end_time),
+            },
+        )
+
+
 @router.post(
     "/public",
     response_model=AppointmentResponse,
@@ -45,6 +94,7 @@ async def public_book_appointment(
     Public customer booking endpoint.
     Protected by an atomic Redis token-bucket rate limiter keyed by `tenant_id`.
     If rate limit is exceeded, responds with HTTP 429 Too Many Requests and Retry-After headers.
+    Enforces service-layer staff overlap check and DB-level EXCLUDE USING gist defense-in-depth.
     """
     # 1. Enforce Token Bucket Rate Limit per tenant_id
     rate_res = limiter.check_rate_limit(tenant_id=booking_in.tenant_id)
@@ -66,9 +116,8 @@ async def public_book_appointment(
     )
     tenant = tenant_res.scalar_one_or_none()
     if not tenant:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Tenant '{booking_in.tenant_id}' not found or inactive",
+        raise NotFoundError(
+            message=f"Tenant '{booking_in.tenant_id}' not found or inactive",
         )
 
     # 3. Validate Service exists and belongs to this tenant
@@ -81,9 +130,8 @@ async def public_book_appointment(
     )
     service = service_res.scalar_one_or_none()
     if not service:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Service with id {booking_in.service_id} not found in this tenant",
+        raise NotFoundError(
+            message=f"Service with id {booking_in.service_id} not found in this tenant",
         )
 
     # 4. Validate Staff user exists and belongs to this tenant
@@ -96,12 +144,24 @@ async def public_book_appointment(
     )
     staff = staff_res.scalar_one_or_none()
     if not staff:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Staff user with id {booking_in.user_id} not found in this tenant",
+        raise NotFoundError(
+            message=f"Staff user with id {booking_in.user_id} not found in this tenant",
         )
 
-    # 5. Find or auto-provision Client under this tenant
+    # 5. Calculate end_time if not explicitly provided
+    start_time = booking_in.start_time
+    end_time = booking_in.end_time or (start_time + timedelta(minutes=service.duration))
+
+    # 6. Service-layer Overlap Check
+    await check_staff_overlap(
+        db=db,
+        tenant_id=booking_in.tenant_id,
+        user_id=booking_in.user_id,
+        start_time=start_time,
+        end_time=end_time,
+    )
+
+    # 7. Find or auto-provision Client under this tenant
     client_res = await db.execute(
         select(Client).where(
             Client.tenant_id == booking_in.tenant_id,
@@ -124,11 +184,7 @@ async def public_book_appointment(
             client.phone = booking_in.client_phone
         await db.flush()
 
-    # 6. Calculate end_time if not explicitly provided
-    start_time = booking_in.start_time
-    end_time = booking_in.end_time or (start_time + timedelta(minutes=service.duration))
-
-    # 7. Create Appointment
+    # 8. Create and Persist Appointment (with DB-level constraint fallback)
     appointment = Appointment(
         tenant_id=booking_in.tenant_id,
         client_id=client.id,
@@ -140,10 +196,21 @@ async def public_book_appointment(
         notes=booking_in.notes,
     )
     db.add(appointment)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        err_msg = str(exc)
+        if "no_overlapping_staff_appointments" in err_msg or "exclusion" in err_msg.lower() or "conflict" in err_msg.lower():
+            raise ConflictError(
+                message="Staff member is already booked during this time window.",
+                details={"user_id": booking_in.user_id, "start_time": str(start_time), "end_time": str(end_time)},
+            )
+        raise
+
     await db.refresh(appointment)
 
-    # 8. Schedule Celery reminder task 24 hours prior to appointment start
+    # 9. Schedule Celery reminder task 24 hours prior to appointment start
     reminder_eta = appointment.start_time - timedelta(hours=24)
     send_reminder.apply_async(args=[appointment.id], eta=reminder_eta)  # type: ignore
 
@@ -163,8 +230,8 @@ async def create_appointment(
 ):
     """
     Create a new appointment under the current tenant.
-    Dispatches a scheduled Celery reminder task configured for 24 hours prior to appointment start time:
-    `send_reminder.apply_async(args=[appointment.id], eta=appointment.start_time - timedelta(hours=24))`
+    Enforces service-layer staff overlap check and DB-level EXCLUDE USING gist defense-in-depth.
+    Dispatches a scheduled Celery reminder task configured for 24 hours prior to appointment start time.
     """
     tenant_id = current_user.tenant_id
 
@@ -174,9 +241,8 @@ async def create_appointment(
     )
     client = client_res.scalar_one_or_none()
     if not client:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Client with id {appointment_in.client_id} not found in this tenant",
+        raise NotFoundError(
+            message=f"Client with id {appointment_in.client_id} not found in this tenant",
         )
 
     # 2. Validate that service exists and belongs to this tenant
@@ -185,9 +251,8 @@ async def create_appointment(
     )
     service = service_res.scalar_one_or_none()
     if not service:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Service with id {appointment_in.service_id} not found in this tenant",
+        raise NotFoundError(
+            message=f"Service with id {appointment_in.service_id} not found in this tenant",
         )
 
     # 3. Validate that assigned staff member exists and belongs to this tenant
@@ -196,12 +261,21 @@ async def create_appointment(
     )
     staff = staff_res.scalar_one_or_none()
     if not staff:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Staff user with id {appointment_in.user_id} not found in this tenant",
+        raise NotFoundError(
+            message=f"Staff user with id {appointment_in.user_id} not found in this tenant",
         )
 
-    # 4. Create and persist appointment record
+    # 4. Service-layer Overlap Check (if appointment is not CANCELLED or RESCHEDULED)
+    if appointment_in.status not in (AppointmentStatus.CANCELLED, AppointmentStatus.RESCHEDULED):
+        await check_staff_overlap(
+            db=db,
+            tenant_id=tenant_id,
+            user_id=appointment_in.user_id,
+            start_time=appointment_in.start_time,
+            end_time=appointment_in.end_time,
+        )
+
+    # 5. Create and persist appointment record (with DB-level constraint fallback)
     appointment = Appointment(
         tenant_id=tenant_id,
         client_id=appointment_in.client_id,
@@ -213,10 +287,21 @@ async def create_appointment(
         notes=appointment_in.notes,
     )
     db.add(appointment)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        err_msg = str(exc)
+        if "no_overlapping_staff_appointments" in err_msg or "exclusion" in err_msg.lower() or "conflict" in err_msg.lower():
+            raise ConflictError(
+                message="Staff member is already booked during this time window.",
+                details={"user_id": appointment_in.user_id, "start_time": str(appointment_in.start_time), "end_time": str(appointment_in.end_time)},
+            )
+        raise
+
     await db.refresh(appointment)
 
-    # 5. Schedule Celery reminder task 24 hours prior to appointment start time
+    # 6. Schedule Celery reminder task 24 hours prior to appointment start time
     reminder_eta = appointment.start_time - timedelta(hours=24)
     send_reminder.apply_async(args=[appointment.id], eta=reminder_eta)  # type: ignore
 
@@ -276,10 +361,7 @@ async def get_appointment(
     result = await db.execute(stmt)
     appointment = result.scalar_one_or_none()
     if not appointment:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Appointment not found",
-        )
+        raise NotFoundError(message="Appointment not found")
     return appointment
 
 
@@ -296,6 +378,7 @@ async def update_appointment(
 ):
     """
     Update appointment fields (e.g. status, schedule time, notes, service, staff).
+    Enforces service-layer staff overlap check and DB-level exclusion constraint if time or staff changed.
     """
     stmt = select(Appointment).where(
         Appointment.id == appointment_id,
@@ -304,16 +387,41 @@ async def update_appointment(
     result = await db.execute(stmt)
     appointment = result.scalar_one_or_none()
     if not appointment:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Appointment not found",
-        )
+        raise NotFoundError(message="Appointment not found")
 
     update_data = appointment_in.model_dump(exclude_unset=True)
+
+    # Determine prospective fields for overlap checking
+    target_user_id = update_data.get("user_id", appointment.user_id)
+    target_start_time = update_data.get("start_time", appointment.start_time)
+    target_end_time = update_data.get("end_time", appointment.end_time)
+    target_status = update_data.get("status", appointment.status)
+
+    if target_status not in (AppointmentStatus.CANCELLED, AppointmentStatus.RESCHEDULED):
+        await check_staff_overlap(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=target_user_id,
+            start_time=target_start_time,
+            end_time=target_end_time,
+            exclude_appointment_id=appointment.id,
+        )
+
     for field, value in update_data.items():
         setattr(appointment, field, value)
 
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        err_msg = str(exc)
+        if "no_overlapping_staff_appointments" in err_msg or "exclusion" in err_msg.lower() or "conflict" in err_msg.lower():
+            raise ConflictError(
+                message="Staff member is already booked during this time window.",
+                details={"user_id": target_user_id, "start_time": str(target_start_time), "end_time": str(target_end_time)},
+            )
+        raise
+
     await db.refresh(appointment)
     return appointment
 
@@ -338,10 +446,7 @@ async def delete_appointment(
     result = await db.execute(stmt)
     appointment = result.scalar_one_or_none()
     if not appointment:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Appointment not found",
-        )
+        raise NotFoundError(message="Appointment not found")
 
     await db.delete(appointment)
     await db.commit()

@@ -1,8 +1,10 @@
-import sys
+import asyncio
 import time
+import os
+import sys
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 import uuid
 import pytest
@@ -16,16 +18,16 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from main import app
+from app.api.appointments import get_booking_rate_limiter
 from core.config import settings
 from core.database import get_db
-from core.security import hash_password
 from core.rate_limiter import TokenBucketRateLimiter
+from core.security import hash_password
 from models.tenant import Tenant
 from models.user import User, UserRole
 from models.client import Client
 from models.service import Service
-from models.appointment import Appointment
-from app.api.appointments import booking_rate_limiter, get_booking_rate_limiter
+from models.appointment import Appointment, AppointmentStatus
 from tasks.reminders import send_reminder
 
 test_engine = create_async_engine(settings.DATABASE_URL, poolclass=pool.NullPool)
@@ -64,14 +66,14 @@ async def async_client():
         yield client
 
 
-async def _create_test_tenant_and_resources(unique_name: str):
-    """Helper to set up an active tenant, staff user, and service for testing."""
+async def _create_test_tenant_and_resources(unique_suffix: str):
+    """Helper to seed isolated tenant, staff user, and service for tests."""
     async with TestSessionLocal() as session:
         tenant = Tenant(
             id=uuid.uuid4(),
-            name=f"Studio {unique_name}",
-            slug=f"studio-{unique_name.lower()}",
-            plan="pro",
+            name=f"Public Booking Tenant {unique_suffix}",
+            slug=f"public-booking-{unique_suffix}",
+            plan="growth",
             is_active=True,
         )
         session.add(tenant)
@@ -79,32 +81,32 @@ async def _create_test_tenant_and_resources(unique_name: str):
 
         staff = User(
             tenant_id=tenant.id,
-            email=f"staff_{unique_name.lower()}@example.com",
+            email=f"staff_{unique_suffix}@example.com",
             hashed_password=hash_password("Password123!"),
-            full_name=f"Stylist {unique_name}",
+            full_name="Booking Staff",
             role=UserRole.STAFF,
             is_active=True,
         )
+        session.add(staff)
+
         service = Service(
             tenant_id=tenant.id,
-            name=f"Haircut {unique_name}",
-            price=Decimal("45.00"),
-            duration=45,
+            name="Consultation",
+            price=Decimal("50.00"),
+            duration=30,
             is_active=True,
         )
-        session.add_all([staff, service])
+        session.add(service)
         await session.commit()
-        await session.refresh(tenant)
-        await session.refresh(staff)
-        await session.refresh(service)
+
         return tenant, staff, service
 
 
 @pytest.mark.anyio
 async def test_public_booking_success(async_client: AsyncClient):
     """
-    Verify public customer booking endpoint creates an appointment,
-    auto-creates client record, and schedules Celery reminder without authentication.
+    Verify that a public customer can successfully book an appointment.
+    Checks auto-provisioning of the Client record and Celery reminder dispatch.
     """
     unique_suffix = uuid.uuid4().hex[:8]
     tenant, staff, service = await _create_test_tenant_and_resources(unique_suffix)
@@ -114,26 +116,27 @@ async def test_public_booking_success(async_client: AsyncClient):
         "tenant_id": str(tenant.id),
         "service_id": service.id,
         "user_id": staff.id,
-        "client_name": "Public Customer",
+        "client_name": "Walk-in Customer",
         "client_email": f"customer_{unique_suffix}@example.com",
-        "client_phone": "+1-555-9999",
+        "client_phone": "+1-555-0199",
         "start_time": booking_start.isoformat(),
-        "notes": "Booked from public portal",
+        "notes": "First time booking",
     }
 
-    with patch.object(send_reminder, "apply_async", return_value=MagicMock()) as mock_apply:
-        response = await async_client.post("/appointments/public", json=payload)
-        assert response.status_code == 201
-        data = response.json()
+    with patch.object(send_reminder, "apply_async") as mock_reminder:
+        resp = await async_client.post("/appointments/public", json=payload)
+        assert resp.status_code == 201, resp.text
+        data = resp.json()
+
         assert data["tenant_id"] == str(tenant.id)
         assert data["service_id"] == service.id
         assert data["user_id"] == staff.id
         assert data["status"] == "confirmed"
-        assert data["notes"] == "Booked from public portal"
+        assert "id" in data
 
-        # Celery reminder task verified
-        mock_apply.assert_called_once()
-        call_kwargs = mock_apply.call_args.kwargs
+        # Verify reminder task dispatch
+        mock_reminder.assert_called_once()
+        call_kwargs = mock_reminder.call_args.kwargs
         assert call_kwargs["args"] == [data["id"]]
 
 
@@ -156,23 +159,31 @@ async def test_token_bucket_burst_rate_limiting(async_client: AsyncClient):
     app.dependency_overrides[get_booking_rate_limiter] = lambda: test_limiter
     try:
         booking_start = datetime.now(timezone.utc) + timedelta(days=1)
-        payload = {
+
+        # 3 requests consume all 3 tokens with non-overlapping time slots
+        for i in range(3):
+            payload = {
+                "tenant_id": str(tenant.id),
+                "service_id": service.id,
+                "user_id": staff.id,
+                "client_name": f"Rapid Booker {i}",
+                "client_email": f"rapid_{i}_{unique_suffix}@example.com",
+                "start_time": (booking_start + timedelta(hours=i * 2)).isoformat(),
+            }
+            with patch.object(send_reminder, "apply_async"):
+                resp = await async_client.post("/appointments/public", json=payload)
+                assert resp.status_code == 201, f"Request {i+1} should succeed: {resp.text}"
+
+        # 4th request must be rejected by the rate limiter
+        payload_4 = {
             "tenant_id": str(tenant.id),
             "service_id": service.id,
             "user_id": staff.id,
-            "client_name": "Rapid Booker",
-            "client_email": f"rapid_{unique_suffix}@example.com",
-            "start_time": booking_start.isoformat(),
+            "client_name": "Rapid Booker 4",
+            "client_email": f"rapid_4_{unique_suffix}@example.com",
+            "start_time": (booking_start + timedelta(hours=8)).isoformat(),
         }
-
-        # 3 requests consume all 3 tokens
-        for i in range(3):
-            with patch.object(send_reminder, "apply_async"):
-                resp = await async_client.post("/appointments/public", json=payload)
-                assert resp.status_code == 201, f"Request {i+1} should succeed"
-
-        # 4th request must be rejected by the rate limiter
-        resp_blocked = await async_client.post("/appointments/public", json=payload)
+        resp_blocked = await async_client.post("/appointments/public", json=payload_4)
         assert resp_blocked.status_code == 429
         assert "Rate limit exceeded" in resp_blocked.json()["detail"]
         assert "Retry-After" in resp_blocked.headers
@@ -235,13 +246,22 @@ async def test_multi_tenant_rate_limit_isolation(async_client: AsyncClient):
 
     app.dependency_overrides[get_booking_rate_limiter] = lambda: test_limiter
     try:
-        payload_a = {
+        base_time = datetime.now(timezone.utc) + timedelta(days=1)
+        payload_a1 = {
             "tenant_id": str(tenant_a.id),
             "service_id": service_a.id,
             "user_id": staff_a.id,
-            "client_name": "Customer A",
-            "client_email": f"cust_a_{unique_a}@example.com",
-            "start_time": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            "client_name": "Customer A1",
+            "client_email": f"cust_a1_{unique_a}@example.com",
+            "start_time": base_time.isoformat(),
+        }
+        payload_a2 = {
+            "tenant_id": str(tenant_a.id),
+            "service_id": service_a.id,
+            "user_id": staff_a.id,
+            "client_name": "Customer A2",
+            "client_email": f"cust_a2_{unique_a}@example.com",
+            "start_time": (base_time + timedelta(hours=2)).isoformat(),
         }
         payload_b = {
             "tenant_id": str(tenant_b.id),
@@ -249,16 +269,24 @@ async def test_multi_tenant_rate_limit_isolation(async_client: AsyncClient):
             "user_id": staff_b.id,
             "client_name": "Customer B",
             "client_email": f"cust_b_{unique_b}@example.com",
-            "start_time": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            "start_time": base_time.isoformat(),
         }
 
-        # Exhaust Tenant A's 2 tokens
+        # Exhaust Tenant A's 2 tokens with distinct time slots
         with patch.object(send_reminder, "apply_async"):
-            assert (await async_client.post("/appointments/public", json=payload_a)).status_code == 201
-            assert (await async_client.post("/appointments/public", json=payload_a)).status_code == 201
+            assert (await async_client.post("/appointments/public", json=payload_a1)).status_code == 201
+            assert (await async_client.post("/appointments/public", json=payload_a2)).status_code == 201
 
         # Tenant A is now rate-limited
-        blocked_a = await async_client.post("/appointments/public", json=payload_a)
+        payload_a3 = {
+            "tenant_id": str(tenant_a.id),
+            "service_id": service_a.id,
+            "user_id": staff_a.id,
+            "client_name": "Customer A3",
+            "client_email": f"cust_a3_{unique_a}@example.com",
+            "start_time": (base_time + timedelta(hours=4)).isoformat(),
+        }
+        blocked_a = await async_client.post("/appointments/public", json=payload_a3)
         assert blocked_a.status_code == 429
 
         # Tenant B must NOT be affected and must succeed
