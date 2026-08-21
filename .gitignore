@@ -45,7 +45,7 @@ htmlcov/
 *.log
 
 # Alembic
-alembic.ini
+# alembic.ini is required in production container
 
 # mypy
 .mypy_cache/
