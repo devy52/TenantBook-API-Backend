@@ -164,8 +164,8 @@ Even if a developer executes `SELECT * FROM appointments;` without a `WHERE` cla
 
 1. **Clone and enter repository**:
    ```bash
-   git clone https://github.com/example/tenant_book.git
-   cd tenant_book
+   git clone https://github.com/devy52/TenantBook-API-Backend.git
+   cd TenantBook-API-Backend
    ```
 
 2. **Copy environment variables**:
